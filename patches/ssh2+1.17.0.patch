@@ -1,0 +1,54 @@
+diff --git a/node_modules/ssh2/lib/agent.js b/node_modules/ssh2/lib/agent.js
+index bb495d1..4a329fc 100644
+--- a/node_modules/ssh2/lib/agent.js
++++ b/node_modules/ssh2/lib/agent.js
+@@ -165,7 +165,7 @@ const PageantAgent = (() => {
+   const RET_ERR_BINSTDOUT = 14;
+   const RET_ERR_BADLEN = 15;
+ 
+-  const EXEPATH = resolve(__dirname, '..', 'util/pagent.exe');
++  const EXEPATH = '/__not_supported_in_workers__/util/pagent.exe';
+   const ERROR = {
+     [RET_ERR_BADARGS]: new Error('Invalid pagent.exe arguments'),
+     [RET_ERR_UNAVAILABLE]: new Error('Pageant is not running'),
+diff --git a/node_modules/ssh2/lib/protocol/crypto.js b/node_modules/ssh2/lib/protocol/crypto.js
+index 851cc73..075cdd5 100644
+--- a/node_modules/ssh2/lib/protocol/crypto.js
++++ b/node_modules/ssh2/lib/protocol/crypto.js
+@@ -27,7 +27,10 @@ let AESGCMDecipher;
+ let ChaChaPolyDecipher;
+ let GenericDecipher;
+ try {
+-  binding = require('./crypto/build/Release/sshcrypto.node');
++  // Loader path obfuscated so workers/esbuild bundlers don't try to resolve the .node file.
++  const r = eval('require');
++  const p = './crypto/build/Release/sshcrypto' + '.node';
++  binding = r(p);
+   ({ AESGCMCipher, ChaChaPolyCipher, GenericCipher,
+      AESGCMDecipher, ChaChaPolyDecipher, GenericDecipher } = binding);
+ } catch {}
+@@ -1578,21 +1581,9 @@ module.exports = {
+   MAC_INFO,
+   bindingAvailable: !!binding,
+   init: (() => {
+-    // eslint-disable-next-line no-async-promise-executor
+-    return new Promise(async (resolve, reject) => {
+-      try {
+-        POLY1305_WASM_MODULE = await require('./crypto/poly1305.js')();
+-        POLY1305_RESULT_MALLOC = POLY1305_WASM_MODULE._malloc(16);
+-        poly1305_auth = POLY1305_WASM_MODULE.cwrap(
+-          'poly1305_auth',
+-          null,
+-          ['number', 'array', 'number', 'array', 'number', 'array']
+-        );
+-      } catch (ex) {
+-        return reject(ex);
+-      }
+-      resolve();
+-    });
++    // TapSSH spike: skip poly1305 wasm init (uses __dirname in Emscripten code).
++    // ChaCha20-Poly1305 cipher is filtered out at config level. Resolve immediately.
++    return Promise.resolve();
+   })(),
+ 
+   NullCipher,

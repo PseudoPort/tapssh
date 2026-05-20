@@ -1,0 +1,38 @@
+{
+  "name": "tapssh",
+  "private": true,
+  "version": "1.0.0",
+  "description": "SSH and SFTP from your phone, in a browser. One Cloudflare Worker, your data in IndexedDB.",
+  "license": "MIT",
+  "author": "Wahyu Widagdo Purnomo (https://maswahyu.eu.org)",
+  "homepage": "https://ssh.maswahyu.biz.id",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/PseudoPort/tapssh.git"
+  },
+  "bugs": {
+    "url": "https://github.com/PseudoPort/tapssh/issues"
+  },
+  "type": "module",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "postinstall": "patch-package",
+    "dev:worker": "npm -w @tapssh/worker run dev",
+    "dev:web": "npm -w @tapssh/web run dev",
+    "build": "npm -w @tapssh/shared run build && npm -w @tapssh/web run build",
+    "deploy": "npm run build && npm -w @tapssh/worker run deploy",
+    "deploy:worker": "npm -w @tapssh/worker run deploy",
+    "typecheck": "npm -w @tapssh/shared run typecheck && npm -w @tapssh/worker run typecheck && npm -w @tapssh/web run typecheck"
+  },
+  "devDependencies": {
+    "patch-package": "^8.0.1",
+    "postinstall-postinstall": "^2.1.0",
+    "typescript": "5.8.3"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

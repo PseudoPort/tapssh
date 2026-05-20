@@ -1,0 +1,41 @@
+name = "tapssh-worker"
+main = "src/index.ts"
+account_id = "ceb07e1b9702881109b892feb090c403"
+compatibility_date = "2026-05-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Serve the built web app from the worker. Vite output lands here.
+[assets]
+directory = "../web/dist"
+binding = "ASSETS"
+# We handle SPA fallback manually in the worker so that requests for
+# /assets/<hash>.js that miss return a real 404 instead of being rewritten
+# to index.html. Returning HTML for a JS request causes "Failed to fetch
+# dynamically imported module" in stale browser tabs, with no easy recovery.
+not_found_handling = "none"
+
+# Custom domain — Cloudflare automatically provisions DNS + SSL when this is
+# in the same zone you own. No need to add a CNAME by hand.
+[[routes]]
+pattern = "ssh.maswahyu.biz.id"
+custom_domain = true
+
+[[durable_objects.bindings]]
+name = "SSH_SESSION"
+class_name = "SSHSession"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SSHSession"]
+
+# Rate limiter — sliding window, applied at edge before the worker runs.
+# 30 session-create attempts per IP per minute. WebSocket frames pass freely
+# once the session is open; this only throttles `POST /api/sessions`.
+[[ratelimits]]
+name = "SESSION_CREATE_LIMITER"
+namespace_id = "1001"
+simple = { limit = 30, period = 60 }
+
+# Observability — keep tail logs for debugging in early production.
+[observability]
+enabled = true

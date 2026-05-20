@@ -1,0 +1,87 @@
+@import 'tailwindcss';
+
+/* TapSSH theme tokens. Mobile-first; dark default. */
+:root {
+  --tap-bg: #0b0f17;
+  --tap-bg-elev: #131826;
+  --tap-border: #1f2837;
+  --tap-text: #e5e7eb;
+  --tap-text-mute: #9aa4b2;
+  --tap-accent: #38bdf8;
+  --tap-danger: #f87171;
+  --tap-ok: #34d399;
+}
+
+html,
+body,
+#root {
+  /* Use the visual viewport height when available so the layout collapses
+   * around the on-screen keyboard. The hook in store/ui.ts updates --app-h
+   * via visualViewport.resize. Falls back to 100dvh (modern browsers) and
+   * 100vh (older). */
+  height: var(--app-h, 100dvh);
+}
+
+body {
+  background: var(--tap-bg);
+  color: var(--tap-text);
+  -webkit-font-smoothing: antialiased;
+  font-family:
+    ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+}
+
+/* Min touch target 44px. */
+.tap-btn {
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 16px;
+  border-radius: 10px;
+  font-weight: 500;
+  background: var(--tap-bg-elev);
+  color: var(--tap-text);
+  border: 1px solid var(--tap-border);
+  transition: filter 120ms ease;
+}
+.tap-btn:hover {
+  filter: brightness(1.15);
+}
+.tap-btn:active {
+  filter: brightness(0.95);
+}
+.tap-btn-primary {
+  background: var(--tap-accent);
+  color: #042033;
+  border: none;
+}
+
+.tap-input {
+  min-height: 44px;
+  width: 100%;
+  padding: 0 14px;
+  border-radius: 10px;
+  background: var(--tap-bg-elev);
+  border: 1px solid var(--tap-border);
+  color: var(--tap-text);
+  font-size: 16px; /* prevents iOS zoom on focus */
+}
+.tap-input:focus {
+  outline: 2px solid var(--tap-accent);
+  outline-offset: 1px;
+}
+
+.tap-card {
+  background: var(--tap-bg-elev);
+  border: 1px solid var(--tap-border);
+  border-radius: 12px;
+}
+
+@supports (padding: max(0px)) {
+  .safe-bottom {
+    padding-bottom: max(env(safe-area-inset-bottom), 0px);
+  }
+  .safe-top {
+    padding-top: max(env(safe-area-inset-top), 0px);
+  }
+}
