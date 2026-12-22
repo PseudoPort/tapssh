@@ -6,8 +6,19 @@ Cloudflare Worker + Durable Object SSH session host.
 
 - `GET /api/health` — service ping
 - `POST /api/sessions` — create new SSH session, returns `{sessionId, graceMs}`
-- `GET /ws/session/:id` — upgrade WebSocket to attached session
-- `GET /api/sessions/:id/state` — debug introspection
+- `GET /ws/session/:id` — upgrade WebSocket to attached session, with these optional parameters:
+  - `view=files` — only wants answers to its own SFTP requests, no terminal output
+  - `since=<position>` — has seen the output up to there, and only needs the rest
+  - `page=<id>` — replaces the socket that the same page opened before for the same view
+- `GET /api/sessions/:id/state` — debug introspection; 410 once the session is gone
+- `POST /api/sessions/:id/disconnect` — end a session
+
+Unknown `/api` paths answer 404 as JSON.
+
+`packages/shared/src/index.ts` describes the messages on the WebSocket. It
+closes with 1000 when the session ends, with 4000 when the browser is too far
+behind with the output, and with 4001 when `page` has connected again. After the
+last two the session goes on.
 
 ## Durable Object
 
@@ -16,8 +27,8 @@ Cloudflare Worker + Durable Object SSH session host.
 - optional PTY shell stream
 - lazy SFTP handle
 - attached WebSockets set
-- ring buffer of recent terminal output frames (replayed on reconnect)
-- grace timer that tears down SSH if no WS attaches within `graceMs`
+- 512 KB log of recent terminal output (replayed on reconnect; after a short drop, only what was missed)
+- alarm that repeats every 30 seconds while no WS is attached: it keeps the object in memory and ends the session after `graceMs` (2 hours, `SESSION_GRACE_MS`)
 
 Algorithm policy (proven on Workers via spike 002):
 
@@ -43,6 +54,5 @@ npm -w @tapssh/worker run dev    # http://localhost:8787
 npm -w @tapssh/worker run deploy
 ```
 
-The route is configured outside this `wrangler.toml` (zone block commented out).
-Real `ssh.maswahyu.biz.id` mapping happens via the Cloudflare dashboard or a
-follow-up wrangler config once the production deploy is approved.
+`wrangler.toml` declares the custom domain `ssh.maswahyu.biz.id`. A deploy ends
+running sessions.
