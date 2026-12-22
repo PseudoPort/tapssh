@@ -1,0 +1,7 @@
+{
+  "extends": "../../apps/worker/tsconfig.json",
+  "compilerOptions": {
+    "paths": { "@tapssh/shared": ["./shared.ts"] }
+  },
+  "include": ["shared.ts"]
+}

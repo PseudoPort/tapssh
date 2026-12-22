@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "predev": "node -e \"fs.mkdirSync('../web/dist',{recursive:true})\"",
     "dev": "wrangler dev --port 8787",
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit"
@@ -11,7 +12,7 @@
   "dependencies": {
     "@tapssh/shared": "*",
     "cpu-features": "0.0.10",
-    "hono": "4.12.19",
+    "hono": "4.13.27",
     "ssh2": "1.17.0"
   },
   "devDependencies": {

@@ -37,75 +37,79 @@ export function HostFingerprintDialog({
   return (
     <div className="absolute inset-0 z-50 flex items-end justify-center bg-black/60 sm:items-center">
       <div
-        className={`w-full max-w-md rounded-t-2xl border p-4 shadow-xl sm:rounded-2xl ${
+        className={`flex max-h-full w-full max-w-md flex-col rounded-t-2xl border p-4 shadow-xl sm:rounded-2xl ${
           mismatch
             ? 'border-rose-700 bg-rose-950/80'
             : 'border-[var(--tap-border)] bg-[var(--tap-bg-elev)]'
         }`}
       >
-        <div className="mb-3 flex items-center gap-2">
-          <span className="text-xl">{mismatch ? '⚠️' : '🔑'}</span>
-          <h2 className="text-base font-semibold">
-            {mismatch ? 'Host key mismatch' : 'Verify host fingerprint'}
-          </h2>
+        <div className="min-h-0 overflow-y-auto">
+          <div className="mb-3 flex items-center gap-2">
+            <span className="text-xl">{mismatch ? '⚠️' : '🔑'}</span>
+            <h2 className="text-base font-semibold">
+              {mismatch ? 'Host key mismatch' : 'Verify host fingerprint'}
+            </h2>
+          </div>
+
+          {mismatch ? (
+            <div className="mb-3 space-y-2 text-sm text-rose-100">
+              <p className="font-medium">
+                The fingerprint for {fingerprint.hostId} has changed since you last connected.
+              </p>
+              <p className="text-rose-200/80">
+                This could mean the server was reinstalled, or that someone is intercepting your connection.
+                Do not continue unless you can verify the new fingerprint with the server administrator.
+              </p>
+            </div>
+          ) : (
+            <p className="mb-3 text-sm text-[var(--tap-text-mute)]">
+              First time connecting to <span className="font-mono text-[var(--tap-text)]">{fingerprint.hostId}</span>. Confirm the fingerprint matches what the server admin published.
+            </p>
+          )}
+
+          <FingerprintBlock label="New fingerprint" fp={fingerprint} accent={mismatch ? 'rose' : 'sky'} />
+          {mismatch && knownHost && (
+            <div className="mt-2">
+              <FingerprintBlock
+                label={`Stored (trusted ${formatDate(knownHost.trustedAt)})`}
+                fp={{
+                  hostId: knownHost.id,
+                  algorithm: knownHost.algorithm,
+                  sha256: knownHost.sha256,
+                  sha256Colons: colonize(knownHost.sha256),
+                  openssh: knownHost.openssh,
+                }}
+                accent="amber"
+              />
+            </div>
+          )}
         </div>
 
-        {mismatch ? (
-          <div className="mb-3 space-y-2 text-sm text-rose-100">
-            <p className="font-medium">
-              The fingerprint for {fingerprint.hostId} has changed since you last connected.
-            </p>
-            <p className="text-rose-200/80">
-              This could mean the server was reinstalled, or that someone is intercepting your connection.
-              Do not continue unless you can verify the new fingerprint with the server administrator.
-            </p>
-          </div>
-        ) : (
-          <p className="mb-3 text-sm text-[var(--tap-text-mute)]">
-            First time connecting to <span className="font-mono text-[var(--tap-text)]">{fingerprint.hostId}</span>. Confirm the fingerprint matches what the server admin published.
+        <div className="shrink-0">
+          <p className="mt-3 text-[11px] text-[var(--tap-text-mute)]">
+            Auto-rejecting in <span className="font-mono">{seconds}s</span>
           </p>
-        )}
 
-        <FingerprintBlock label="New fingerprint" fp={fingerprint} accent={mismatch ? 'rose' : 'sky'} />
-        {mismatch && knownHost && (
-          <div className="mt-2">
-            <FingerprintBlock
-              label={`Stored (trusted ${formatDate(knownHost.trustedAt)})`}
-              fp={{
-                hostId: knownHost.id,
-                algorithm: knownHost.algorithm,
-                sha256: knownHost.sha256,
-                sha256Colons: colonize(knownHost.sha256),
-                openssh: knownHost.openssh,
-              }}
-              accent="amber"
-            />
+          <div className="mt-3 grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              className="rounded-md border border-[var(--tap-border)] bg-[var(--tap-bg)] py-2 text-sm font-medium active:bg-slate-800/40"
+              onClick={onReject}
+            >
+              Reject
+            </button>
+            <button
+              type="button"
+              className={`rounded-md py-2 text-sm font-medium ${
+                mismatch
+                  ? 'border border-rose-500 bg-rose-900/60 text-rose-50 active:bg-rose-800/70'
+                  : 'border border-sky-500 bg-sky-900/60 text-sky-50 active:bg-sky-800/70'
+              }`}
+              onClick={onTrust}
+            >
+              {mismatch ? 'Trust new key' : 'Trust and connect'}
+            </button>
           </div>
-        )}
-
-        <p className="mt-3 text-[11px] text-[var(--tap-text-mute)]">
-          Auto-rejecting in <span className="font-mono">{seconds}s</span>
-        </p>
-
-        <div className="mt-3 grid grid-cols-2 gap-2">
-          <button
-            type="button"
-            className="rounded-md border border-[var(--tap-border)] bg-[var(--tap-bg)] py-2 text-sm font-medium active:bg-slate-800/40"
-            onClick={onReject}
-          >
-            Reject
-          </button>
-          <button
-            type="button"
-            className={`rounded-md py-2 text-sm font-medium ${
-              mismatch
-                ? 'border border-rose-500 bg-rose-900/60 text-rose-50 active:bg-rose-800/70'
-                : 'border border-sky-500 bg-sky-900/60 text-sky-50 active:bg-sky-800/70'
-            }`}
-            onClick={onTrust}
-          >
-            {mismatch ? 'Trust new key' : 'Trust and connect'}
-          </button>
         </div>
       </div>
     </div>

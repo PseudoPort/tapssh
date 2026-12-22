@@ -1,198 +1,190 @@
 // Durable Object: SSHSession
-// Holds one ssh2.Client + optional shell stream + lazy SFTP handle.
+// Holds one ssh2.Client + optional shell stream + lazy SFTP channel.
 // Tunnels JSON messages between attached WebSockets and the SSH connection.
-// Reconnect grace window: SSH stays alive briefly after the last WS detaches.
+// The SSH connection outlives its browsers by SESSION_GRACE_MS.
 
 import { DurableObject } from 'cloudflare:workers'
 import { Buffer } from 'node:buffer'
 // @ts-ignore - ssh2 ships no types; runtime is patched for Workers via patch-package.
 import ssh2 from 'ssh2'
 
+import { SESSION_GRACE_MS } from '@tapssh/shared'
 import type {
   ClientMessage,
+  CreateSessionRequest,
   HostKeyFingerprint,
   ServerMessage,
+  SessionState,
   SessionStatus,
-  SftpEntry,
-  SftpStat,
+  SftpRequest,
 } from '@tapssh/shared'
 
 import { CFSockAdapter } from '../lib/cf-sock-adapter.js'
+import { OutputLog } from '../lib/output-log.js'
+import { answered, RemoteFiles, SftpError, toSftpError } from '../lib/remote-files.js'
 
 interface Env {
   SSH_SESSION: DurableObjectNamespace
 }
 
-interface CreateBody {
-  host: string
-  port: number
-  username: string
-  password?: string
-  privateKey?: string
-  passphrase?: string
-  graceMs?: number
+/** The worker has already checked `host`; `address` is its spelling for `connect()`. */
+export type CreateBody = CreateSessionRequest & { address: string }
+
+// Each step of the login has its own limit, so that the time someone takes to
+// check a fingerprint doesn't count against the server.
+const CONNECT_TIMEOUT_MS = 15_000
+const HOST_VERIFY_TIMEOUT_MS = 30_000
+const AUTH_TIMEOUT_MS = 30_000
+
+// Cloudflare evicts an object that sees no events for a minute or two, open SSH
+// connection or not. An alarm is an event.
+const ALARM_INTERVAL_MS = 30_000
+
+// Output a browser may have waiting before the shell is paused for it, and how
+// long it may then hold up the shell without catching up at all.
+const MAX_UNACKED_BYTES = 1024 * 1024
+const STALL_TIMEOUT_MS = 15_000
+
+// How long the SSH connection stays open for a save when the session ends.
+const FINISH_SAVE_MS = 10_000
+
+interface Client {
+  /** Which page this is. It stays the same when that page connects again. */
+  page: string | null
+  /** Files tabs only want answers to their own requests. */
+  wantsTerminal: boolean
+  files: RemoteFiles
+  /** Output bytes sent but not drawn yet. null until the browser's first ack. */
+  unacked: number | null
 }
 
-// Keep detached mobile sessions alive for a long window. Mobile browsers often
-// suspend/kill WebSockets while the SSH transport is still fine. We only tear
-// down immediately when the SSH shell exits, SSH transport errors/closes, host
-// is rejected, or the user explicitly disconnects. If the browser detaches,
-// keep the SSH session available for manual reattach instead of killing it
-// after a short grace window.
-const DEFAULT_GRACE_MS = 24 * 60 * 60_000 // 24 hours detached grace
-const OUTPUT_LOG_MAX = 200
-
 export class SSHSession extends DurableObject<Env> {
-  conn: any | null = null
-  shellStream: any | null = null
-  sftpHandle: any | null = null
-  status: SessionStatus = 'connecting'
-  closedReason: string | null = null
+  // Everything lives in memory. After an eviction or a deploy the object starts
+  // over from here, and the session it held is gone.
+  private status: SessionStatus = 'closed'
+  private closedReason: string | null = 'session expired'
 
-  sockets: Set<WebSocket> = new Set()
-  graceTimer: ReturnType<typeof setTimeout> | null = null
-  graceMs: number = DEFAULT_GRACE_MS
+  private conn: any | null = null
+  private sftp: Promise<any> | null = null
+  private readyWaiters: { resolve: () => void; reject: (err: Error) => void }[] = []
+  private stepTimer: ReturnType<typeof setTimeout> | undefined
 
-  outputLog: string[] = []
-  pendingShellStart: { rows: number; cols: number } | null = null
+  private clients = new Map<WebSocket, Client>()
+  private detachedAt = 0
+  /** The terminal that was attached or used last. */
+  private frontTerminal: WebSocket | null = null
+  /** Saves and clean-ups that go on after their browser left. */
+  private unfinished = new Set<Promise<void>>()
+
+  private shell: any | null = null
+  private shellState: 'none' | 'wanted' | 'open' = 'none'
+  private shellPaused = false
+  private stallTimer: ReturnType<typeof setTimeout> | undefined
+  private size = { rows: 24, cols: 80 }
+  private output = new OutputLog()
 
   // Host-key trust state.
-  hostFingerprint: HostKeyFingerprint | null = null
-  hostFingerprintExpiresAt: number | null = null
-  hostVerifyCallback: ((trusted: boolean) => void) | null = null
-  hostVerifyTimer: ReturnType<typeof setTimeout> | null = null
-  hostTrusted = false
+  private hostFingerprint: HostKeyFingerprint | null = null
+  private hostFingerprintExpiresAt = 0
+  private hostVerifyCallback: ((trusted: boolean) => void) | null = null
+  private trustedKey: string | null = null
 
-  log(msg: string) {
+  private log(msg: string) {
     console.log(`[do ${this.ctx.id.toString().slice(0, 8)}] ${msg}`)
   }
 
-  broadcast(payload: ServerMessage) {
-    const msg = JSON.stringify(payload)
-    for (const ws of this.sockets) {
-      try {
-        ws.send(msg)
-      } catch {}
-    }
+  private broadcast(payload: ServerMessage) {
+    for (const ws of this.clients.keys()) send(ws, payload)
+  }
+
+  private broadcastTerminal(payload: ServerMessage) {
+    for (const [ws, client] of this.clients) if (client.wantsTerminal) send(ws, payload)
   }
 
   async fetch(req: Request): Promise<Response> {
     const url = new URL(req.url)
-    if (url.pathname === '/create') return this.handleCreate(req)
-    if (url.pathname === '/attach') return this.handleAttach(req)
-    if (url.pathname === '/state') {
-      return Response.json({
-        status: this.status,
-        sockets: this.sockets.size,
-        closedReason: this.closedReason,
-        outputLogFrames: this.outputLog.length,
-        graceMs: this.graceMs,
-      })
+    switch (url.pathname) {
+      case '/create':
+        return this.handleCreate(req)
+      case '/attach':
+        return this.handleAttach(req, url.searchParams)
+      case '/state': {
+        const state: SessionState = { status: this.status, closedReason: this.closedReason }
+        return Response.json(state, { status: this.status === 'closed' ? 410 : 200 })
+      }
+      case '/disconnect':
+        this.teardown('client-disconnect')
+        return Response.json({ ok: true })
     }
     return new Response('not found', { status: 404 })
   }
 
-  async handleCreate(req: Request): Promise<Response> {
+  // ───────── Login ─────────
+
+  private async handleCreate(req: Request): Promise<Response> {
     if (this.conn) {
       return Response.json({ ok: false, error: 'already started' }, { status: 409 })
     }
     const body = await req.json<CreateBody>()
-    if (typeof body?.graceMs === 'number' && body.graceMs > 0) {
-      this.graceMs = body.graceMs
-    }
 
     const conn = new ssh2.Client()
     this.conn = conn
-    this.status = 'connecting'
+    this.closedReason = null
+    this.setStatus('connecting')
+    this.limitStep(CONNECT_TIMEOUT_MS, 'The server did not answer in time')
 
-    conn.on('error', (err: any) => {
-      this.log('ssh error: ' + (err?.message || err))
-      this.broadcast({
-        type: 'error',
-        code: err?.code,
-        message: err?.message || String(err),
-        level: err?.level,
-      })
-      this.teardown('ssh-error: ' + (err?.message || err))
-    })
+    conn.on('error', (err: any) => this.fail(err?.message || String(err)))
     conn.on('end', () => this.teardown('ssh-end'))
     conn.on('close', () => this.teardown('ssh-close'))
     conn.on('ready', () => {
-      this.status = 'ready'
-      this.broadcast({ type: 'status', status: 'ready' })
+      clearTimeout(this.stepTimer)
+      this.setStatus('ready')
       this.log('ssh ready')
-      if (this.pendingShellStart) {
-        const { rows, cols } = this.pendingShellStart
-        this.pendingShellStart = null
-        this.log(`flush pending shell.start ${rows}x${cols}`)
-        this.startShell(rows, cols)
-      }
+      if (this.shellState === 'wanted') this.openShell()
     })
 
-    let sock: CFSockAdapter
-    try {
-      sock = new CFSockAdapter(body.host, body.port)
-    } catch (err: any) {
-      this.teardown('connect-failed: ' + (err?.message || err))
-      return Response.json(
-        { ok: false, error: 'connect failed: ' + (err?.message || err) },
-        { status: 502 },
-      )
-    }
-    sock.on('error', (err: any) => this.log('sock error: ' + (err?.message || err)))
-
-    const hostId = `${body.host}:${body.port}`
-    const HOST_VERIFY_TIMEOUT_MS = 30_000
+    // Some servers only take a password as the answer to a question.
+    let passwordGiven = false
+    conn.on(
+      'keyboard-interactive',
+      (
+        _name: string,
+        _instructions: string,
+        _lang: string,
+        prompts: { prompt: string; echo?: boolean }[],
+        answer: (answers: string[]) => void,
+      ) => {
+        const unexpected =
+          prompts.find((p) => !asksForPassword(p)) ?? (passwordGiven ? prompts[0] : null)
+        if (unexpected) {
+          const question = unexpected.prompt.trim()
+          return this.fail(
+            /new password/i.test(question)
+              ? 'This password has expired. Set a new one with another SSH client first'
+              : passwordGiven && asksForPassword(unexpected)
+                ? 'The server did not accept this password'
+                : `The server asked "${question}", which TapSSH can't answer yet`,
+          )
+        }
+        if (prompts.length > 0) passwordGiven = true
+        answer(prompts.map(() => body.password!))
+      },
+    )
 
     const cfg: any = {
       host: body.host,
       port: body.port,
       username: body.username,
-      sock,
-      readyTimeout: 15_000,
+      // Replaced by limitStep(), which knows about the host key question.
+      readyTimeout: 0,
       // Keep the SSH transport alive while the user is idle (mobile screen
       // off, tab backgrounded, etc.). Server replies, client checks, both
       // sides agree the link is healthy. Without this, NAT / Cloudflare /
       // server-side idle reapers can silently drop the connection.
       keepaliveInterval: 20_000,
       keepaliveCountMax: 6,
-      hostVerifier: (key: any, callback: (trusted: boolean) => void) => {
-        // ssh2 calls this synchronously during the handshake. We hash the
-        // host public key, broadcast the fingerprint to all attached sockets,
-        // and stash the callback so client trust/reject responses can resume
-        // or abort the handshake. If no client responds within the timeout,
-        // the connection is rejected and the DO tears down.
-        try {
-          const buf: Buffer = Buffer.isBuffer(key) ? key : Buffer.from(key)
-          const fingerprint = makeFingerprint(hostId, buf)
-          this.hostFingerprint = fingerprint
-          this.hostFingerprintExpiresAt = Date.now() + HOST_VERIFY_TIMEOUT_MS
-          this.hostVerifyCallback = callback
-          this.status = 'verifying-host'
-          this.broadcast({ type: 'status', status: 'verifying-host' })
-          this.broadcast({
-            type: 'host.fingerprint',
-            fingerprint,
-            expiresInMs: HOST_VERIFY_TIMEOUT_MS,
-          })
-          this.log(`host fingerprint ${fingerprint.openssh}`)
-          this.hostVerifyTimer = setTimeout(() => {
-            if (!this.hostVerifyCallback) return
-            this.log('host verification timed out')
-            this.broadcast({
-              type: 'error',
-              code: 'HOST_VERIFY_TIMEOUT',
-              message: 'Host fingerprint not confirmed in time',
-            })
-            try { this.hostVerifyCallback(false) } catch {}
-            this.hostVerifyCallback = null
-            this.hostVerifyTimer = null
-          }, HOST_VERIFY_TIMEOUT_MS)
-        } catch (err: any) {
-          this.log('hostVerifier error: ' + (err?.message || err))
-          callback(false)
-        }
-      },
+      hostVerifier: (key: Uint8Array, decide: (trusted: boolean) => void) =>
+        this.verifyHost(makeFingerprint(`${body.host}:${body.port}`, key), decide),
       algorithms: {
         cipher: ['aes128-ctr', 'aes192-ctr', 'aes256-ctr'],
         hmac: [
@@ -203,27 +195,83 @@ export class SSHSession extends DurableObject<Env> {
         ],
       },
     }
-    if (body.password) cfg.password = body.password
+    if (body.password) {
+      cfg.password = body.password
+      cfg.tryKeyboard = true
+    }
     if (body.privateKey) cfg.privateKey = body.privateKey
     if (body.passphrase) cfg.passphrase = body.passphrase
 
     try {
+      cfg.sock = new CFSockAdapter(body.address, body.port)
+      cfg.sock.on('error', (err: any) => this.log('sock error: ' + (err?.message || err)))
       conn.connect(cfg)
     } catch (err: any) {
-      this.teardown('connect-throw: ' + (err?.message || err))
-      return Response.json(
-        { ok: false, error: 'connect throw: ' + (err?.message || err) },
-        { status: 502 },
-      )
+      cfg.sock?.destroy() // Already open, but ssh2 doesn't know about it yet.
+      const error = body.privateKey
+        ? describeKeyError(err?.message || String(err), body.privateKey)
+        : err?.message || String(err)
+      this.teardown('connect-failed: ' + error)
+      return Response.json({ ok: false, error }, { status: 400 })
     }
-    return Response.json({
-      ok: true,
-      sessionId: this.ctx.id.toString(),
-      graceMs: this.graceMs,
+    return Response.json({ ok: true, graceMs: SESSION_GRACE_MS })
+  }
+
+  private setStatus(status: SessionStatus) {
+    this.status = status
+    this.broadcast({ type: 'status', status })
+    if (status === 'ready') {
+      for (const waiter of this.readyWaiters.splice(0)) waiter.resolve()
+    }
+  }
+
+  private limitStep(ms: number, message: string) {
+    clearTimeout(this.stepTimer)
+    this.stepTimer = setTimeout(() => this.fail(message), ms)
+  }
+
+  private fail(message: string) {
+    if (this.status === 'closed') return
+    this.log('ssh error: ' + message)
+    this.broadcast({ type: 'error', message })
+    this.teardown('ssh-error: ' + message)
+  }
+
+  /**
+   * Ask the attached browsers whether to trust the host key. The handshake
+   * waits until one of them answers.
+   */
+  private verifyHost(fingerprint: HostKeyFingerprint, decide: (trusted: boolean) => void) {
+    // Servers renew their encryption keys during long sessions, and ssh2 asks
+    // again every time. The answer for the same host key is known.
+    if (this.trustedKey) return decide(fingerprint.sha256 === this.trustedKey)
+
+    this.hostFingerprint = fingerprint
+    this.hostFingerprintExpiresAt = Date.now() + HOST_VERIFY_TIMEOUT_MS
+    this.hostVerifyCallback = decide
+    this.limitStep(HOST_VERIFY_TIMEOUT_MS, 'Host fingerprint not confirmed in time')
+    this.setStatus('verifying-host')
+    this.broadcast({
+      type: 'host.fingerprint',
+      fingerprint,
+      expiresInMs: HOST_VERIFY_TIMEOUT_MS,
     })
   }
 
-  handleAttach(req: Request): Response {
+  private answerHostKey(trusted: boolean) {
+    const decide = this.hostVerifyCallback
+    if (!decide || !this.hostFingerprint) return
+    this.hostVerifyCallback = null
+    if (!trusted) return this.teardown('host-rejected')
+    this.trustedKey = this.hostFingerprint.sha256
+    this.limitStep(AUTH_TIMEOUT_MS, 'The server took too long to log in')
+    this.setStatus('authenticating')
+    decide(true)
+  }
+
+  // ───────── Browsers ─────────
+
+  private handleAttach(req: Request, params: URLSearchParams): Response {
     if (req.headers.get('Upgrade') !== 'websocket') {
       return new Response('expected upgrade', { status: 426 })
     }
@@ -234,326 +282,319 @@ export class SSHSession extends DurableObject<Env> {
       )
     }
     const pair = new WebSocketPair()
-    const [client, server] = Object.values(pair) as [WebSocket, WebSocket]
-    server.accept()
-    this.sockets.add(server)
-    if (this.graceTimer) {
-      clearTimeout(this.graceTimer)
-      this.graceTimer = null
-      this.log('grace cancelled — reattach')
+    const [browser, ws] = Object.values(pair) as [WebSocket, WebSocket]
+    ws.accept()
+    const page = params.get('page')
+    const wantsTerminal = params.get('view') !== 'files'
+    this.clients.set(ws, {
+      page,
+      wantsTerminal,
+      files: new RemoteFiles(() => this.getSftp()),
+      unacked: null,
+    })
+    void this.ctx.storage.deleteAlarm()
+    ws.addEventListener('message', (ev: MessageEvent) => this.onWsMessage(ws, ev))
+    ws.addEventListener('close', () => this.onWsClose(ws))
+    ws.addEventListener('error', () => this.onWsClose(ws))
+    if (wantsTerminal) this.frontTerminal = ws
+    // A phone comes back while its previous connection still looks open. What
+    // is stuck in there must not run after all when the network recovers.
+    for (const [old, client] of this.clients) {
+      if (old === ws || !page || client.page !== page) continue
+      if (client.wantsTerminal === wantsTerminal) this.drop(old, 4001, 'replaced')
     }
-    server.addEventListener('message', (ev: MessageEvent) => this.onWsMessage(server, ev))
-    server.addEventListener('close', () => this.onWsClose(server))
-    server.addEventListener('error', () => this.onWsClose(server))
 
-    server.send(JSON.stringify({ type: 'status', status: this.status }))
-    if (this.hostFingerprint && this.hostVerifyCallback) {
-      // Pending host verification — replay so a fresh tab/refresh sees the
-      // dialog. Use a remaining-time hint so the client UI can show countdown.
-      const remaining = Math.max(
-        1000,
-        (this.hostFingerprintExpiresAt ?? Date.now()) - Date.now(),
-      )
-      server.send(
-        JSON.stringify({
+    send(ws, { type: 'status', status: this.status })
+    if (wantsTerminal) {
+      if (this.hostFingerprint && this.hostVerifyCallback) {
+        // Pending host verification — replay so a fresh tab/refresh sees the
+        // dialog. Use a remaining-time hint so the client UI can show countdown.
+        send(ws, {
           type: 'host.fingerprint',
           fingerprint: this.hostFingerprint,
-          expiresInMs: remaining,
-        }),
-      )
+          expiresInMs: Math.max(1000, this.hostFingerprintExpiresAt - Date.now()),
+        })
+      }
+      if (this.output.end > 0) this.replay(ws, params.get('since'))
     }
-    if (this.outputLog.length) {
-      server.send(JSON.stringify({ type: 'resumed', frames: this.outputLog.length }))
-      for (const frame of this.outputLog) server.send(frame)
-    }
-    return new Response(null, { status: 101, webSocket: client })
+    return new Response(null, { status: 101, webSocket: browser })
   }
 
-  onWsClose(ws: WebSocket) {
-    this.sockets.delete(ws)
-    if (this.sockets.size === 0 && this.status !== 'closed') {
-      this.log(`no listeners — start grace ${this.graceMs}ms`)
-      this.graceTimer = setTimeout(() => {
-        this.log('grace expired — tearing down ssh')
-        this.teardown('grace-expired')
-      }, this.graceMs)
+  private replay(ws: WebSocket, since: string | null) {
+    const { reset, pieces } = this.output.since(since === null ? NaN : Number(since))
+    send(ws, { type: 'resumed', reset })
+    for (const { data, end } of pieces) send(ws, outputMessage(data, end))
+    send(ws, { type: 'terminal.live' })
+  }
+
+  private drop(ws: WebSocket, code: number, reason: string) {
+    closeSocket(ws, code, reason)
+    this.onWsClose(ws)
+  }
+
+  private onWsClose(ws: WebSocket) {
+    const client = this.clients.get(ws)
+    if (!client) return
+    this.clients.delete(ws)
+    this.finishFiles(client)
+    if (this.frontTerminal === ws) {
+      const others = [...this.clients].filter(([, other]) => other.wantsTerminal)
+      this.frontTerminal = others.at(-1)?.[0] ?? null
+    }
+    this.throttleShell()
+    if (this.clients.size === 0 && this.status !== 'closed') {
+      this.log('no browser attached, waiting for one to come back')
+      this.detachedAt = Date.now()
+      void this.ctx.storage.setAlarm(Date.now() + ALARM_INTERVAL_MS)
     }
   }
 
-  onWsMessage(_ws: WebSocket, ev: MessageEvent) {
-    let msg: ClientMessage
+  private finishFiles(client: Client) {
+    const work = client.files.closeAll()
+    this.unfinished.add(work)
+    void work.then(() => this.unfinished.delete(work))
+  }
+
+  /** Repeats while no browser is attached, to stay in memory and to know when to stop. */
+  async alarm() {
+    if (this.status === 'closed' || this.clients.size > 0) return
+    if (Date.now() - this.detachedAt >= SESSION_GRACE_MS) return this.teardown('grace-expired')
+    await this.ctx.storage.setAlarm(Date.now() + ALARM_INTERVAL_MS)
+  }
+
+  private onWsMessage(ws: WebSocket, ev: MessageEvent) {
+    const client = this.clients.get(ws)
+    if (!client) return
     try {
       const text =
         typeof ev.data === 'string' ? ev.data : new TextDecoder().decode(ev.data as ArrayBuffer)
-      msg = JSON.parse(text) as ClientMessage
-    } catch {
-      return
+      this.handleMessage(ws, client, JSON.parse(text) as ClientMessage)
+    } catch (err: any) {
+      this.log('ignored a message: ' + (err?.message || err))
     }
+  }
+
+  private handleMessage(ws: WebSocket, client: Client, msg: ClientMessage) {
     switch (msg.type) {
       case 'shell.start':
-        return this.startShell(msg.rows, msg.cols)
-      case 'host.trust': {
-        if (this.hostVerifyCallback) {
-          this.log('host trusted by client')
-          this.hostTrusted = true
-          if (this.hostVerifyTimer) {
-            clearTimeout(this.hostVerifyTimer)
-            this.hostVerifyTimer = null
-          }
-          const cb = this.hostVerifyCallback
-          this.hostVerifyCallback = null
-          this.status = 'authenticating'
-          this.broadcast({ type: 'status', status: 'authenticating' })
-          try { cb(true) } catch {}
-        }
+        this.resize(msg.rows, msg.cols)
+        if (this.shellState !== 'none') return
+        this.shellState = 'wanted'
+        if (this.status === 'ready') this.openShell()
         return
-      }
-      case 'host.reject': {
-        if (this.hostVerifyCallback) {
-          this.log('host rejected by client')
-          if (this.hostVerifyTimer) {
-            clearTimeout(this.hostVerifyTimer)
-            this.hostVerifyTimer = null
-          }
-          const cb = this.hostVerifyCallback
-          this.hostVerifyCallback = null
-          try { cb(false) } catch {}
-          this.teardown('host-rejected')
-        }
-        return
-      }
       case 'terminal.input':
-        if (this.shellStream) this.shellStream.write(Buffer.from(msg.data, 'base64'))
+        if (!msg.auto) this.frontTerminal = ws
+        else if (this.frontTerminal !== ws) return
+        this.shell?.write(Buffer.from(msg.data, 'base64'))
         return
       case 'terminal.resize':
-        if (this.shellStream) this.shellStream.setWindow(msg.rows, msg.cols, 0, 0)
-        return
-      case 'sftp.list':
-        return this.sftpOp(msg.requestId, async (sftp) => {
-          const entries: SftpEntry[] = await new Promise((res, rej) =>
-            sftp.readdir(msg.path, (e: any, r: any[]) =>
-              e
-                ? rej(e)
-                : res(
-                    r.map((x: any) => ({
-                      name: x.filename,
-                      longname: x.longname,
-                      size: x.attrs?.size,
-                      mode: x.attrs?.mode,
-                      mtime: x.attrs?.mtime,
-                    })),
-                  ),
-            ),
-          )
-          return { op: 'list' as const, path: msg.path, entries }
-        })
-      case 'sftp.read':
-        return this.sftpOp(msg.requestId, async (sftp) => {
-          const buf: Buffer = await new Promise((res, rej) =>
-            sftp.readFile(msg.path, (e: any, d: Buffer) => (e ? rej(e) : res(d))),
-          )
-          const enc = msg.encoding || 'utf8'
-          return {
-            op: 'read' as const,
-            path: msg.path,
-            bytes: buf.length,
-            content: enc === 'base64' ? buf.toString('base64') : buf.toString('utf8'),
-            encoding: enc,
-          }
-        })
-      case 'sftp.write':
-        return this.sftpOp(msg.requestId, async (sftp) => {
-          const enc = msg.encoding || 'utf8'
-          const buf =
-            enc === 'base64'
-              ? Buffer.from(msg.content, 'base64')
-              : Buffer.from(msg.content, 'utf8')
-          await new Promise<void>((res, rej) =>
-            sftp.writeFile(msg.path, buf, (e: any) => (e ? rej(e) : res())),
-          )
-          return { op: 'write' as const, path: msg.path, bytes: buf.length }
-        })
-      case 'sftp.rename':
-        return this.sftpOp(msg.requestId, async (sftp) => {
-          await new Promise<void>((res, rej) =>
-            sftp.rename(msg.from, msg.to, (e: any) => (e ? rej(e) : res())),
-          )
-          return { op: 'rename' as const, from: msg.from, to: msg.to }
-        })
-      case 'sftp.posixRename':
-        return this.sftpOp(msg.requestId, async (sftp) => {
-          // OpenSSH `posix-rename@openssh.com` extension — atomic rename that
-          // overwrites the target if it exists. Standard SFTP v3 rename is
-          // forbidden from overwriting, which is why we need this for atomic
-          // saves. ssh2 exposes it as ext_openssh_rename.
-          if (typeof sftp.ext_openssh_rename !== 'function') {
-            const err: any = new Error(
-              'posix-rename extension not supported by remote sftp server',
-            )
-            err.code = 'NO_EXT'
-            throw err
-          }
-          await new Promise<void>((res, rej) =>
-            sftp.ext_openssh_rename(msg.from, msg.to, (e: any) =>
-              e ? rej(e) : res(),
-            ),
-          )
-          return { op: 'posixRename' as const, from: msg.from, to: msg.to }
-        })
-      case 'sftp.unlink':
-        return this.sftpOp(msg.requestId, async (sftp) => {
-          await new Promise<void>((res, rej) =>
-            sftp.unlink(msg.path, (e: any) => (e ? rej(e) : res())),
-          )
-          return { op: 'unlink' as const, path: msg.path }
-        })
-      case 'sftp.mkdir':
-        return this.sftpOp(msg.requestId, async (sftp) => {
-          await new Promise<void>((res, rej) =>
-            sftp.mkdir(msg.path, (e: any) => (e ? rej(e) : res())),
-          )
-          return { op: 'mkdir' as const, path: msg.path }
-        })
-      case 'sftp.rmdir':
-        return this.sftpOp(msg.requestId, async (sftp) => {
-          await new Promise<void>((res, rej) =>
-            sftp.rmdir(msg.path, (e: any) => (e ? rej(e) : res())),
-          )
-          return { op: 'rmdir' as const, path: msg.path }
-        })
-      case 'sftp.stat':
-        return this.sftpOp(msg.requestId, async (sftp) => {
-          const stat: any = await new Promise((res, rej) =>
-            sftp.stat(msg.path, (e: any, s: any) => (e ? rej(e) : res(s))),
-          )
-          const out: SftpStat = {
-            size: stat?.size,
-            mode: stat?.mode,
-            mtime: stat?.mtime,
-            atime: stat?.atime,
-            isDirectory: typeof stat?.isDirectory === 'function' ? stat.isDirectory() : null,
-          }
-          return { op: 'stat' as const, path: msg.path, stat: out }
-        })
+        return this.resize(msg.rows, msg.cols)
+      case 'terminal.ack':
+        client.unacked = Math.max(0, (client.unacked ?? 0) - msg.bytes)
+        return this.throttleShell(true)
+      case 'host.trust':
+        return this.answerHostKey(true)
+      case 'host.reject':
+        return this.answerHostKey(false)
       case 'ping':
-        return this.broadcast({ type: 'pong' })
+        return send(ws, { type: 'pong' })
       case 'disconnect':
         return this.teardown('client-disconnect')
+      default:
+        if (msg.type?.startsWith('sftp.')) void this.answerSftp(ws, client.files, msg)
     }
   }
 
-  startShell(rows: number, cols: number) {
-    if (!this.conn || this.shellStream) return
-    if (this.status !== 'ready') {
-      this.pendingShellStart = { rows, cols }
-      this.log(`shell.start queued — status=${this.status}`)
+  // ───────── Shell ─────────
+
+  private openShell() {
+    this.shellState = 'open'
+    const size = this.size
+    this.conn.shell({ ...size, term: 'xterm-256color' }, (err: any, stream: any) => {
+      if (err) {
+        this.shellState = 'none'
+        this.broadcast({ type: 'error', code: 'shell-open', message: err.message })
+        return
+      }
+      this.shell = stream
+      if (this.size !== size) stream.setWindow(this.size.rows, this.size.cols, 0, 0)
+      const onData = (data: Buffer) => this.onShellOutput(data)
+      stream.on('data', onData)
+      stream.stderr.on('data', onData)
+      stream.on('close', (code: number | null, signal?: string) => {
+        this.broadcastTerminal({ type: 'terminal.close', code: code ?? null, signal })
+        this.shell = null
+        this.teardown('shell-closed')
+      })
+      this.broadcastTerminal({ type: 'terminal.opened' })
+    })
+  }
+
+  private resize(rows: number, cols: number) {
+    // Remembered as well, for a shell that is still to be opened.
+    this.size = { rows, cols }
+    this.shell?.setWindow(rows, cols, 0, 0)
+  }
+
+  private onShellOutput(data: Buffer) {
+    this.output.push(data)
+    const message = JSON.stringify(outputMessage(data, this.output.end))
+    for (const [ws, client] of this.clients) {
+      if (!client.wantsTerminal) continue
+      send(ws, message)
+      if (client.unacked !== null) client.unacked += data.length
+    }
+    this.throttleShell()
+  }
+
+  /**
+   * Stop reading from the shell while a browser is too far behind. The SSH
+   * window then fills up and the program itself waits, instead of its output
+   * piling up here. Without a browser the shell runs freely.
+   */
+  private throttleShell(progress = false) {
+    const limit = this.shellPaused ? MAX_UNACKED_BYTES / 2 : MAX_UNACKED_BYTES
+    const behind = [...this.clients].filter(([, client]) => (client.unacked ?? 0) > limit)
+    if (behind.length === 0) {
+      clearTimeout(this.stallTimer)
+      if (this.shellPaused) this.shell?.resume()
+      this.shellPaused = false
       return
     }
-    this.conn.shell(
-      { rows, cols, term: 'xterm-256color' } as any,
-      (err: any, stream: any) => {
-        if (err) {
-          this.broadcast({
-            type: 'error',
-            code: 'shell-open',
-            message: err.message,
-          })
-          return
-        }
-        this.shellStream = stream
-        const onData = (d: Buffer) => {
-          const frame = JSON.stringify({
-            type: 'terminal.output',
-            data: d.toString('base64'),
-          })
-          this.outputLog.push(frame)
-          if (this.outputLog.length > OUTPUT_LOG_MAX) this.outputLog.shift()
-          for (const ws of this.sockets) {
-            try {
-              ws.send(frame)
-            } catch {}
-          }
-        }
-        stream.on('data', onData)
-        stream.stderr.on('data', onData)
-        stream.on('close', (code: number, signal: string) => {
-          this.broadcast({ type: 'terminal.close', code, signal })
-          this.shellStream = null
-          this.teardown('shell-closed')
-        })
-        this.broadcast({ type: 'terminal.opened', rows, cols })
-      },
-    )
+    if (this.shellPaused && !progress) return
+    this.shellPaused = true
+    this.shell?.pause()
+    // A phone that went to sleep must not hold up the program forever. It can
+    // reattach and catch up from the log.
+    clearTimeout(this.stallTimer)
+    this.stallTimer = setTimeout(() => {
+      for (const [ws] of behind) this.drop(ws, 4000, 'too far behind')
+    }, STALL_TIMEOUT_MS)
   }
 
-  async sftpOp(
-    requestId: string,
-    fn: (sftp: any) => Promise<Omit<Extract<ServerMessage, { type: 'sftp.result'; ok: true }>, 'type' | 'requestId' | 'ok'>>,
-  ) {
+  // ───────── SFTP ─────────
+
+  private async answerSftp(ws: WebSocket, files: RemoteFiles, request: SftpRequest) {
+    const { requestId } = request
     try {
-      const sftp = await this.getSftp()
-      const result = await fn(sftp)
-      this.broadcast({
-        type: 'sftp.result',
-        requestId,
-        ok: true,
-        ...result,
-      } as ServerMessage)
-    } catch (e: any) {
-      this.broadcast({
-        type: 'sftp.result',
-        requestId,
-        ok: false,
-        error: e?.message || String(e),
-        code: e?.code,
-      })
+      send(ws, { type: 'sftp.result', requestId, ok: true, ...(await files.handle(request)) })
+    } catch (err) {
+      const { message, code } = toSftpError(err)
+      send(ws, { type: 'sftp.result', requestId, ok: false, error: message, code })
     }
   }
 
-  getSftp(): Promise<any> {
-    if (this.sftpHandle) return Promise.resolve(this.sftpHandle)
-    return new Promise((res, rej) =>
-      this.conn.sftp((e: any, sftp: any) => {
-        if (e) return rej(e)
-        this.sftpHandle = sftp
-        res(sftp)
-      }),
-    )
+  /** One channel for everyone, replaced when the server's SFTP process ends. */
+  private getSftp(): Promise<any> {
+    if (this.sftp) return this.sftp
+    const opening = this.openSftp()
+    const forget = () => {
+      if (this.sftp === opening) this.sftp = null
+    }
+    opening.then((sftp) => sftp.on('end', forget), forget)
+    return (this.sftp = opening)
   }
 
-  teardown(reason: string) {
+  private async openSftp(): Promise<any> {
+    // Asking for a channel before the login is done makes the server hang up.
+    await this.whenReady()
+    const sftp = await answered<any>((done) => this.conn.sftp(done)).catch((err) => {
+      // Not as it is: `code` can be an exit code here instead of an SFTP status.
+      throw new SftpError('failed', `This server gives no access to files: ${err?.message || err}`)
+    })
+    sftp.on('error', (err: any) => this.log('sftp error: ' + (err?.message || err)))
+    return sftp
+  }
+
+  private whenReady(): Promise<void> {
+    if (this.status === 'ready') return Promise.resolve()
+    return new Promise((resolve, reject) => this.readyWaiters.push({ resolve, reject }))
+  }
+
+  private teardown(reason: string) {
     if (this.status === 'closed') return
     this.status = 'closed'
     this.closedReason = reason
-    if (this.graceTimer) {
-      clearTimeout(this.graceTimer)
-      this.graceTimer = null
+    clearTimeout(this.stepTimer)
+    clearTimeout(this.stallTimer)
+    void this.ctx.storage.deleteAlarm()
+    for (const waiter of this.readyWaiters.splice(0)) {
+      waiter.reject(new SftpError('failed', 'The session has ended'))
     }
     this.broadcast({ type: 'status', status: 'closed', reason })
-    for (const ws of this.sockets) {
-      try {
-        ws.close(1000, reason)
-      } catch {}
+    for (const [ws, client] of this.clients) {
+      closeSocket(ws, 1000, reason)
+      this.finishFiles(client)
     }
-    this.sockets.clear()
-    if (this.shellStream) {
+    this.clients.clear()
+    if (this.shell) {
       try {
-        this.shellStream.end()
+        this.shell.end()
       } catch {}
-      this.shellStream = null
+      this.shell = null
     }
-    this.sftpHandle = null
-    if (this.conn) {
-      try {
-        this.conn.end()
-      } catch {}
-      this.conn = null
-    }
+    this.sftp = null
+    void this.hangUp(this.conn)
+    this.conn = null
     this.log(`teardown: ${reason}`)
+  }
+
+  private async hangUp(conn: any) {
+    // A save that is cut off can leave half a file behind.
+    if (this.unfinished.size > 0) {
+      const limit = new Promise((resolve) => setTimeout(resolve, FINISH_SAVE_MS))
+      await Promise.race([Promise.all(this.unfinished), limit])
+    }
+    try {
+      conn?.end()
+    } catch {}
   }
 }
 
 // ───────── Helpers ─────────
+
+function send(ws: WebSocket, payload: ServerMessage | string) {
+  try {
+    ws.send(typeof payload === 'string' ? payload : JSON.stringify(payload))
+  } catch {}
+}
+
+/** A reason longer than 123 bytes makes `close()` throw, and the socket stays open. */
+function closeSocket(ws: WebSocket, code: number, reason: string) {
+  let end = reason.length
+  while (Buffer.byteLength(reason.slice(0, end)) > 123) end--
+  try {
+    ws.close(code, reason.slice(0, end))
+  } catch {}
+}
+
+function outputMessage(data: Uint8Array, end: number): ServerMessage {
+  const base64 = Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('base64')
+  return { type: 'terminal.output', data: base64, end }
+}
+
+/** Whether a login question can be answered with the password from the form. */
+function asksForPassword({ prompt, echo }: { prompt: string; echo?: boolean }): boolean {
+  if (echo) return false
+  // Leave out names, as in "Password for me@vscode-box:".
+  const words = prompt.replace(/\S+@\S+/g, '')
+  if (/one.?time/i.test(words)) return false
+  return /password/i.test(words) || !/\b((pass)?code|token|otp|factor)\b/i.test(words)
+}
+
+function describeKeyError(message: string, key: string): string {
+  if (/no passphrase given/i.test(message)) return 'This key needs its passphrase.'
+  if (/integrity check failed|bad (decrypt|passphrase)|authenticat/i.test(message)) {
+    return 'Wrong passphrase for this key.'
+  }
+  if (/BEGIN (ENCRYPTED )?PRIVATE KEY/.test(key)) {
+    return (
+      'This key is in PKCS#8 format, which TapSSH cannot read. ' +
+      'Convert it with "ssh-keygen -p -f <key file>", then paste it again.'
+    )
+  }
+  return message
+}
 
 /**
  * Hash an SSH host public key blob into the fingerprint payload we send to

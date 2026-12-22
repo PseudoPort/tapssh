@@ -22,6 +22,11 @@ body,
   height: var(--app-h, 100dvh);
 }
 
+#root {
+  position: relative;
+  top: var(--app-top, 0);
+}
+
 body {
   background: var(--tap-bg);
   color: var(--tap-text);

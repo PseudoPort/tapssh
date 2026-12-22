@@ -32,6 +32,7 @@ coverage/
 
 # Test artifacts
 spikes/**/.wrangler/
+tests/results/
 
 # Stray dev artifacts
 tmp*.mjs

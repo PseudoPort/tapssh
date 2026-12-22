@@ -1,7 +1,7 @@
 /**
  * CodeMirror 6 editor component.
  *
- * Lazy-loaded by FilesScreen so the ~150 KB CM bundle (plus per-language
+ * Lazy-loaded by FileEditor so the ~150 KB CM bundle (plus per-language
  * grammars) only ships when the user actually opens a text file.
  *
  * Per-extension language extension is also lazy-loaded — typing a Python file
@@ -38,6 +38,10 @@ import { oneDark } from '@codemirror/theme-one-dark'
 export interface EditorProps {
   initialDoc: string
   filename: string
+  fontSize: number
+  readOnly?: boolean
+  /** Leave carriage returns in the text instead of treating them as line breaks. */
+  keepCarriageReturns?: boolean
   /** Called every time the document changes. Debouncing is the caller's job. */
   onChange: (doc: string) => void
   /** Called when the user hits Cmd/Ctrl+S inside the editor. */
@@ -48,6 +52,9 @@ export interface EditorProps {
 export function Editor({
   initialDoc,
   filename,
+  fontSize,
+  readOnly = false,
+  keepCarriageReturns = false,
   onChange,
   onSaveShortcut,
   className,
@@ -55,6 +62,7 @@ export function Editor({
   const hostRef = useRef<HTMLDivElement | null>(null)
   const viewRef = useRef<EditorView | null>(null)
   const langCompartment = useRef(new Compartment())
+  const fontCompartment = useRef(new Compartment())
   // Keep the latest onChange/onSaveShortcut in refs so we don't have to
   // rebuild the EditorView on every parent render.
   const onChangeRef = useRef(onChange)
@@ -105,10 +113,12 @@ export function Editor({
       ]),
       updateListener,
       langCompartment.current.of([]),
+      fontCompartment.current.of(fontTheme(fontSize)),
+      readOnly ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : [],
+      keepCarriageReturns ? EditorState.lineSeparator.of('\n') : [],
       EditorView.theme({
         '&': {
           height: '100%',
-          fontSize: '13px',
         },
         '.cm-scroller': {
           fontFamily:
@@ -138,11 +148,16 @@ export function Editor({
       view.destroy()
       viewRef.current = null
     }
-    // initialDoc is captured at mount; updates flow through reset(initialDoc)
-    // (parent re-mounts the editor by changing the `key` prop) or via the
-    // file path in FilePreview's keyed wrapper.
+    // initialDoc and the options are captured at mount. FilesScreen gives every
+    // file its own FileEditor, and so its own instance of this one.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  useEffect(() => {
+    viewRef.current?.dispatch({
+      effects: fontCompartment.current.reconfigure(fontTheme(fontSize)),
+    })
+  }, [fontSize])
 
   // Lazy-load and apply the language extension matching the filename.
   useEffect(() => {
@@ -160,6 +175,10 @@ export function Editor({
   }, [filename])
 
   return <div ref={hostRef} className={className ?? 'h-full w-full'} />
+}
+
+function fontTheme(size: number): Extension {
+  return EditorView.theme({ '&': { fontSize: `${size}px` } })
 }
 
 /**

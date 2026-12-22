@@ -11,16 +11,15 @@ const tabs: { id: Screen; label: string }[] = [
 export function BottomNav() {
   const screen = useUIStore((s) => s.screen)
   const setScreen = useUIStore((s) => s.setScreen)
-  const sessionId = useSessionStore((s) => s.sessionId)
-  const status = useSessionStore((s) => s.status)
-  const hasSession = sessionId !== null && status !== 'closed' && status !== 'idle'
+  const hasSession = useSessionStore((s) => s.sessionId !== null)
+  const loggedIn = useSessionStore((s) => s.loggedIn)
 
   return (
     <nav className="safe-bottom border-t border-[var(--tap-border)] bg-[var(--tap-bg-elev)]">
       <div className="grid grid-cols-4">
         {tabs.map((tab) => {
           const disabled =
-            (tab.id === 'terminal' || tab.id === 'files') && !hasSession
+            (tab.id === 'terminal' && !hasSession) || (tab.id === 'files' && !loggedIn)
           const active = tab.id === screen
           return (
             <button

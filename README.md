@@ -2,13 +2,13 @@
 
 SSH and SFTP from your phone, in a browser. No native app, no plugin, no relay running on someone else's box. One Cloudflare Worker, your data in IndexedDB.
 
-Live: **[ssh.maswahyu.biz.id](https://ssh.maswahyu.biz.id)**
+Live: **[ssh.maswahyu.eu.org](https://ssh.maswahyu.eu.org)**
 
 ## What it does
 
-Type a host, port, username, and a password or key. The site opens an SSH session, gives you a real terminal (xterm.js) and an SFTP file browser with an inline text editor. Pinch to zoom, swipe through directories, edit a config and save atomically with `posix-rename@openssh.com`. Close the tab — the session keeps running on the worker for 24 hours so you can reattach from another device or after a network drop, and the worker replays the buffered output when you do.
+Type a host, port, username, and a password or key. The site opens an SSH session, gives you a real terminal (xterm.js) and an SFTP file browser with an inline text editor. Pinch to zoom, browse directories, edit a config and save it safely: a temporary file is swapped in with `posix-rename@openssh.com`, keeping permissions and owner. Close the tab — the session keeps running on the worker for 2 hours, and the Connect screen of the same browser lets you resume or end it. Reattaching after a refresh or a network drop works too, and the worker replays the recent output when you do. On a borrowed device, use Disconnect at the top of the Terminal screen, because a session that is still running can be resumed from that browser. A deploy of the worker ends running sessions.
 
-The pieces that usually need a server — credentials, host fingerprints, recent connections, preferences — live in the browser via IndexedDB. Nothing about your servers is stored centrally.
+The pieces that usually need a server — host fingerprints, recent connections — live in the browser via IndexedDB. Passwords and keys are not stored at all: the form keeps them in memory until the login succeeds, and the worker only uses them to log in. Nothing about your servers is stored centrally.
 
 ## Why I built it
 
@@ -21,8 +21,8 @@ It's also a stress test for how far you can push `ssh2` inside a Cloudflare Work
 - **Edge:** Cloudflare Worker (Hono) + Durable Object per session, sqlite-backed
 - **Static assets:** the same Worker serves the SPA — single deploy, single domain
 - **Web:** Vite, React 19, Tailwind v4, xterm.js, CodeMirror 6
-- **SSH:** `ssh2` patched for the Workers runtime (TCP via `cloudflare:sockets`, AES-CTR + HMAC-SHA2-ETM only)
-- **Storage:** IndexedDB (Dexie) on the device — server profiles, history, known hosts, preferences
+- **SSH:** `ssh2` patched for the Workers runtime (TCP via `cloudflare:sockets`, AES-CTR + HMAC-SHA2 only)
+- **Storage:** all on the device — recent servers, login history and trusted host keys in IndexedDB (Dexie); ids of running sessions and text sizes in localStorage; unsaved edits in sessionStorage, so they survive a refresh but not closing the tab
 
 ## Repo layout
 
@@ -33,6 +33,7 @@ apps/
 packages/
   shared/      WebSocket protocol + IndexedDB models
 patches/       patch-package patches for ssh2 / cpu-features
+tests/         Tests of the worker and the app against a real SSH server
 spikes/        Historical feasibility spikes (001-008), kept for reference
 ```
 
@@ -51,11 +52,19 @@ Open `localhost:5173`, fill the connect form. The flow:
 3. The host fingerprint is broadcast — auto-trusted if it matches a stored known host, prompted otherwise
 4. `shell.start` opens a PTY shell, output streams via xterm
 
+## Tests
+
+```bash
+npm test                    # needs Docker, takes about 5 minutes
+```
+
+They drive the app in a browser and log in to a real OpenSSH server, all inside a container. GitHub runs them on every pull request. See [tests/README.md](tests/README.md).
+
 ## Build & deploy
 
 ```bash
-npm run typecheck           # shared + worker + web
-npm run build               # builds shared + web (writes apps/web/dist)
+npm run typecheck           # shared + worker + web + tests
+npm run build               # builds web (writes apps/web/dist)
 npm run deploy              # build + wrangler deploy to Cloudflare
 ```
 
@@ -64,20 +73,22 @@ npm run deploy              # build + wrangler deploy to Cloudflare
 ## What's in the box (1.0)
 
 - Connect form with recent-server list (IndexedDB)
-- Terminal: xterm.js, helper bar for keys phones don't have, pinch-zoom, reconnect-on-refresh, host fingerprint dialog
-- Files: SFTP browser, inline CodeMirror editor, atomic save via OpenSSH `posix-rename` extension
-- Settings: erase local data, manage trusted hosts
+- Terminal: xterm.js, helper bar for keys phones don't have, pinch-zoom, reconnect-on-refresh, resume or end running sessions, host fingerprint dialog
+- Files: SFTP browser, inline CodeMirror editor, safe save that keeps permissions and owner (see limitations), uploads that ask before replacing a file
+- Settings: text size, erase local data, manage trusted hosts
 - Mobile keyboard layout: bottom nav hides while the keyboard is up so the helper bar sits directly above it
-- Manual reconnect when the WebSocket drops — the SSH session itself stays alive on the worker for 24 hours
-- SSRF guard on `POST /api/sessions` for `localhost`, link-local, RFC 1918, `*.internal`, `*.local`
+- Reconnect with a tap when the WebSocket drops, or by itself when you come back to the page — the SSH session itself stays alive on the worker for 2 hours
+- SSRF guard on `POST /api/sessions` for `localhost`, link-local, RFC 1918, `*.internal`, `*.local`, including other spellings (decimal, hex and octal IPv4, a trailing dot, IPv6 loopback, private and mapped forms)
 - Rate limit: 30 session creates per IP per minute
 
 ## Known limitations
 
-- Password and private-key auth only. No agent forwarding, no jump hosts. Not planned for 1.x.
-- Cipher suite is restricted to AES-CTR + HMAC-SHA2-ETM. Workers crypto can't do AES-GCM or chacha20-poly1305 the way `ssh2` expects, so they're explicitly disabled.
+- Password, keyboard-interactive (a password question only, no one-time codes) and private keys, with or without a passphrase. Convert PKCS#8 keys (`BEGIN PRIVATE KEY`) first with `ssh-keygen -p -f <key>`. No agent forwarding, no jump hosts. Not planned for 1.x.
+- Cipher suite is restricted to AES-CTR + HMAC-SHA2 (ETM preferred). Workers crypto can't do AES-GCM or chacha20-poly1305 the way `ssh2` expects, so they're explicitly disabled.
 - One session per Durable Object. Multiplexing would need a different design.
-- File browser caps preview at 256 KB. Bigger files: open in the terminal with your editor of choice.
+- The editor opens UTF-8 text up to 256 KB, keeping line endings and any byte order mark. Other encodings open read-only. Bigger files: open in the terminal with your editor of choice.
+- Uploads are limited to 8 MB.
+- If the folder is read-only, or permissions or owner can't be copied, saving writes into the original file directly. Without `posix-rename@openssh.com`, the swap goes through a backup name. Links are followed. SFTP can't show ACLs, SELinux labels or hard links, so a swap loses them.
 
 ## Spike trail
 

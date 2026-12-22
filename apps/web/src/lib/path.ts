@@ -81,9 +81,9 @@ export function formatBytes(n: number | undefined): string {
 
 export function formatMtime(secs: number | undefined): string {
   if (!secs) return ''
-  try {
-    return new Date(secs * 1000).toISOString().slice(0, 16).replace('T', ' ')
-  } catch {
-    return ''
-  }
+  // In the time zone of the person looking at it, like everything else on their phone.
+  const d = new Date(secs * 1000)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const date = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+  return `${date} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
