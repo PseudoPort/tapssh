@@ -5,7 +5,7 @@
   "description": "SSH and SFTP from your phone, in a browser. One Cloudflare Worker, your data in IndexedDB.",
   "license": "MIT",
   "author": "Wahyu Widagdo Purnomo (https://maswahyu.eu.org)",
-  "homepage": "https://ssh.maswahyu.biz.id",
+  "homepage": "https://ssh.maswahyu.eu.org",
   "repository": {
     "type": "git",
     "url": "https://github.com/PseudoPort/tapssh.git"

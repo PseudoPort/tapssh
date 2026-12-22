@@ -54,5 +54,5 @@ npm -w @tapssh/worker run dev    # http://localhost:8787
 npm -w @tapssh/worker run deploy
 ```
 
-`wrangler.toml` declares the custom domain `ssh.maswahyu.biz.id`. A deploy ends
+`wrangler.toml` declares the custom domain `ssh.maswahyu.eu.org`. A deploy ends
 running sessions.

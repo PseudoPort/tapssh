@@ -17,7 +17,7 @@ not_found_handling = "none"
 # Custom domain — Cloudflare automatically provisions DNS + SSL when this is
 # in the same zone you own. No need to add a CNAME by hand.
 [[routes]]
-pattern = "ssh.maswahyu.biz.id"
+pattern = "ssh.maswahyu.eu.org"
 custom_domain = true
 
 [[durable_objects.bindings]]

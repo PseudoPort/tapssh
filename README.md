@@ -2,7 +2,7 @@
 
 SSH and SFTP from your phone, in a browser. No native app, no plugin, no relay running on someone else's box. One Cloudflare Worker, your data in IndexedDB.
 
-Live: **[ssh.maswahyu.biz.id](https://ssh.maswahyu.biz.id)**
+Live: **[ssh.maswahyu.eu.org](https://ssh.maswahyu.eu.org)**
 
 ## What it does
 
