@@ -2,69 +2,63 @@ import { create } from 'zustand'
 import type { SessionStatus } from '@tapssh/shared'
 import {
   clearPersistedSession,
+  forgetSession,
   writePersistedSession,
+  type PersistedSession,
 } from '../lib/session-storage'
 
 interface SessionState {
   sessionId: string | null
   status: SessionStatus | 'idle' | 'reattaching'
   serverLabel: string | null
-  /** Number of buffered frames replayed by the worker on reattach (UI hint). */
-  resumedFrames: number | null
-  /**
-   * Last directory the Files screen successfully loaded for the current
-   * session. Persists across tab switches so users don't get bounced back to
-   * `/` every time they leave and return to the Files tab.
-   */
-  lastCwd: string | null
-  setSession: (id: string, label: string) => void
-  /** Hydrate from sessionStorage on first mount; does not write. */
-  hydrate: (id: string, label: string) => void
-  setStatus: (s: SessionStatus | 'idle' | 'reattaching') => void
-  setResumedFrames: (n: number | null) => void
-  setLastCwd: (path: string) => void
+  /** `user@host:port`. Unsaved edits are kept per server. */
+  target: string | null
+  /** True once the login succeeded, and still true after the session ended. */
+  loggedIn: boolean
+  /** Why the session ended, in the worker's words. */
+  closedReason: string | null
+  startSession: (id: string, label: string, target: string) => void
+  /** Go back to a session that is already running. */
+  resumeSession: (session: PersistedSession) => void
+  setStatus: (status: SessionStatus, reason?: string | null) => void
   clear: () => void
 }
 
-export const useSessionStore = create<SessionState>((set) => ({
+const NO_SESSION = {
   sessionId: null,
   status: 'idle',
   serverLabel: null,
-  resumedFrames: null,
-  lastCwd: null,
-  setSession: (id, label) => {
+  target: null,
+  loggedIn: false,
+  closedReason: null,
+} as const
+
+export const useSessionStore = create<SessionState>((set, get) => ({
+  ...NO_SESSION,
+  startSession: (sessionId, serverLabel, target) => {
     writePersistedSession({
-      sessionId: id,
-      serverLabel: label,
+      sessionId,
+      serverLabel,
+      target,
       startedAt: new Date().toISOString(),
     })
-    set({
-      sessionId: id,
-      serverLabel: label,
-      status: 'connecting',
-      resumedFrames: null,
-      lastCwd: null,
-    })
+    set({ ...NO_SESSION, sessionId, serverLabel, target, status: 'connecting' })
   },
-  hydrate: (id, label) =>
-    set({
-      sessionId: id,
-      serverLabel: label,
-      status: 'reattaching',
-      resumedFrames: null,
-      lastCwd: null,
-    }),
-  setStatus: (s) => set({ status: s }),
-  setResumedFrames: (n) => set({ resumedFrames: n }),
-  setLastCwd: (path) => set({ lastCwd: path }),
+  resumeSession: (session) => {
+    writePersistedSession(session)
+    const { sessionId, serverLabel, target } = session
+    set({ ...NO_SESSION, sessionId, serverLabel, target, status: 'reattaching' })
+  },
+  setStatus: (status, reason = null) => {
+    const { sessionId, loggedIn } = get()
+    if (status === 'closed') {
+      clearPersistedSession()
+      if (sessionId) forgetSession(sessionId)
+    }
+    set({ status, loggedIn: loggedIn || status === 'ready', closedReason: reason })
+  },
   clear: () => {
     clearPersistedSession()
-    set({
-      sessionId: null,
-      status: 'idle',
-      serverLabel: null,
-      resumedFrames: null,
-      lastCwd: null,
-    })
+    set(NO_SESSION)
   },
 }))

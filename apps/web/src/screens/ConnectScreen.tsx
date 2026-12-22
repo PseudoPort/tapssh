@@ -1,39 +1,30 @@
 import { useEffect, useState } from 'react'
-import { db } from '../lib/db'
+import type { ServerProfile } from '@tapssh/shared'
+import { db, recentServers } from '../lib/db'
+import {
+  endSession,
+  findRunningSessions,
+  STILL_RUNNING,
+  type PersistedSession,
+} from '../lib/session-storage'
+import { connect, useConnectStore } from '../store/connect'
 import { useSessionStore } from '../store/session'
 import { useUIStore } from '../store/ui'
-import type { ServerProfile } from '@tapssh/shared'
-
-interface FormState {
-  alias: string
-  host: string
-  port: string
-  username: string
-  authMethod: 'password' | 'privateKey'
-  password: string
-  privateKey: string
-}
-
-const blank: FormState = {
-  alias: '',
-  host: '',
-  port: '22',
-  username: '',
-  authMethod: 'password',
-  password: '',
-  privateKey: '',
-}
 
 export function ConnectScreen() {
-  const [form, setForm] = useState<FormState>(blank)
+  const form = useConnectStore((s) => s.form)
+  const setForm = useConnectStore((s) => s.setForm)
   const [profiles, setProfiles] = useState<ServerProfile[]>([])
+  const [running, setRunning] = useState<PersistedSession[]>([])
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
-  const setSession = useSessionStore((s) => s.setSession)
   const setScreen = useUIStore((s) => s.setScreen)
 
   useEffect(() => {
-    db.profiles.orderBy('lastConnectedAt').reverse().toArray().then(setProfiles)
+    recentServers()
+      .then(setProfiles)
+      .catch((err) => console.error('could not read the recent servers', err))
+    void findRunningSessions().then(setRunning)
   }, [])
 
   function loadProfile(p: ServerProfile) {
@@ -45,7 +36,29 @@ export function ConnectScreen() {
       authMethod: p.authMethod,
       password: '',
       privateKey: '',
+      passphrase: '',
     })
+  }
+
+  async function removeProfile(p: ServerProfile) {
+    if (!confirm(`Remove ${p.alias ?? `${p.username}@${p.host}`} from this list?`)) return
+    await db.profiles.delete(p.id)
+    setProfiles(await recentServers())
+  }
+
+  function resume(session: PersistedSession) {
+    const { sessionId, resumeSession } = useSessionStore.getState()
+    if (session.sessionId !== sessionId) resumeSession(session)
+    setScreen('terminal')
+  }
+
+  async function end(session: PersistedSession) {
+    const question = `End the session on ${session.serverLabel}? This stops what is running in it.`
+    if (!confirm(question)) return
+    if (!(await endSession(session.sessionId))) return alert(STILL_RUNNING)
+    setRunning((all) => all.filter((s) => s.sessionId !== session.sessionId))
+    const { sessionId, clear } = useSessionStore.getState()
+    if (session.sessionId === sessionId) clear()
   }
 
   async function submit(e: React.FormEvent) {
@@ -53,43 +66,7 @@ export function ConnectScreen() {
     setErr(null)
     setBusy(true)
     try {
-      const port = Number(form.port)
-      if (!Number.isFinite(port) || port < 1 || port > 65535) {
-        throw new Error('Port must be 1-65535.')
-      }
-      const body: Record<string, unknown> = {
-        host: form.host.trim(),
-        port,
-        username: form.username.trim(),
-      }
-      if (form.authMethod === 'password') body.password = form.password
-      else body.privateKey = form.privateKey
-
-      const resp = await fetch('/api/sessions', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(body),
-      })
-      const data = await resp.json()
-      if (!data?.ok) throw new Error(data?.error ?? `HTTP ${resp.status}`)
-
-      const id = crypto.randomUUID()
-      const now = new Date().toISOString()
-      const profile: ServerProfile = {
-        id,
-        alias: form.alias.trim() || undefined,
-        host: form.host.trim(),
-        port,
-        username: form.username.trim(),
-        authMethod: form.authMethod,
-        saveSecret: false,
-        createdAt: now,
-        updatedAt: now,
-        lastConnectedAt: now,
-      }
-      await db.profiles.put(profile)
-
-      setSession(data.sessionId, form.alias.trim() || `${form.username}@${form.host}`)
+      await connect()
       setScreen('terminal')
     } catch (e: any) {
       setErr(e?.message ?? String(e))
@@ -107,6 +84,40 @@ export function ConnectScreen() {
         </p>
       </header>
 
+      {running.length > 0 && (
+        <section className="space-y-2">
+          <h2 className="text-base font-semibold">Running sessions</h2>
+          <ul className="space-y-2">
+            {running.map((s) => (
+              <li
+                key={s.sessionId}
+                className="tap-card flex items-center justify-between gap-3 p-4"
+              >
+                <div className="min-w-0">
+                  <div className="truncate font-medium">{s.serverLabel}</div>
+                  <div className="truncate text-sm text-[var(--tap-text-mute)]">{s.target}</div>
+                  <div className="text-xs text-[var(--tap-text-mute)]">
+                    since {formatStart(s.startedAt)}
+                  </div>
+                </div>
+                <div className="flex shrink-0 gap-2">
+                  <button type="button" className="tap-btn" onClick={() => void end(s)}>
+                    End
+                  </button>
+                  <button
+                    type="button"
+                    className="tap-btn tap-btn-primary"
+                    onClick={() => resume(s)}
+                  >
+                    Resume
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
       <form onSubmit={submit} className="tap-card space-y-4 p-4">
         <h2 className="text-base font-semibold">Quick connect</h2>
 
@@ -114,7 +125,7 @@ export function ConnectScreen() {
           className="tap-input"
           placeholder="Alias (optional)"
           value={form.alias}
-          onChange={(e) => setForm({ ...form, alias: e.target.value })}
+          onChange={(e) => setForm({ alias: e.target.value })}
         />
         <div className="grid grid-cols-3 gap-3">
           <input
@@ -125,7 +136,7 @@ export function ConnectScreen() {
             autoCorrect="off"
             spellCheck={false}
             value={form.host}
-            onChange={(e) => setForm({ ...form, host: e.target.value })}
+            onChange={(e) => setForm({ host: e.target.value })}
             required
           />
           <input
@@ -133,7 +144,7 @@ export function ConnectScreen() {
             placeholder="22"
             inputMode="numeric"
             value={form.port}
-            onChange={(e) => setForm({ ...form, port: e.target.value })}
+            onChange={(e) => setForm({ port: e.target.value })}
             required
           />
         </div>
@@ -144,21 +155,21 @@ export function ConnectScreen() {
           autoCorrect="off"
           spellCheck={false}
           value={form.username}
-          onChange={(e) => setForm({ ...form, username: e.target.value })}
+          onChange={(e) => setForm({ username: e.target.value })}
           required
         />
         <div className="flex gap-2">
           <button
             type="button"
             className={`tap-btn flex-1 ${form.authMethod === 'password' ? 'tap-btn-primary' : ''}`}
-            onClick={() => setForm({ ...form, authMethod: 'password' })}
+            onClick={() => setForm({ authMethod: 'password' })}
           >
             Password
           </button>
           <button
             type="button"
             className={`tap-btn flex-1 ${form.authMethod === 'privateKey' ? 'tap-btn-primary' : ''}`}
-            onClick={() => setForm({ ...form, authMethod: 'privateKey' })}
+            onClick={() => setForm({ authMethod: 'privateKey' })}
           >
             Private key
           </button>
@@ -170,15 +181,28 @@ export function ConnectScreen() {
             type="password"
             placeholder="password"
             value={form.password}
-            onChange={(e) => setForm({ ...form, password: e.target.value })}
+            onChange={(e) => setForm({ password: e.target.value })}
           />
         ) : (
-          <textarea
-            className="tap-input min-h-[120px] py-3"
-            placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
-            value={form.privateKey}
-            onChange={(e) => setForm({ ...form, privateKey: e.target.value })}
-          />
+          <>
+            <textarea
+              className="tap-input min-h-[120px] py-3"
+              placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              value={form.privateKey}
+              onChange={(e) => setForm({ privateKey: e.target.value })}
+            />
+            <input
+              className="tap-input"
+              type="password"
+              placeholder="passphrase (if the key has one)"
+              autoComplete="off"
+              value={form.passphrase}
+              onChange={(e) => setForm({ passphrase: e.target.value })}
+            />
+          </>
         )}
 
         {err && (
@@ -202,7 +226,7 @@ export function ConnectScreen() {
             {profiles.map((p) => (
               <li
                 key={p.id}
-                className="tap-card flex items-center justify-between p-4"
+                className="tap-card flex items-center justify-between gap-3 p-4"
               >
                 <div className="min-w-0">
                   <div className="truncate font-medium">
@@ -212,13 +236,19 @@ export function ConnectScreen() {
                     {p.username}@{p.host}:{p.port} • {p.authMethod}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  className="tap-btn"
-                  onClick={() => loadProfile(p)}
-                >
-                  Use
-                </button>
+                <div className="flex shrink-0 gap-2">
+                  <button
+                    type="button"
+                    className="tap-btn"
+                    aria-label={`Remove ${p.alias ?? `${p.username}@${p.host}`}`}
+                    onClick={() => void removeProfile(p)}
+                  >
+                    ✕
+                  </button>
+                  <button type="button" className="tap-btn" onClick={() => loadProfile(p)}>
+                    Use
+                  </button>
+                </div>
               </li>
             ))}
           </ul>
@@ -226,4 +256,13 @@ export function ConnectScreen() {
       )}
     </div>
   )
+}
+
+function formatStart(iso: string): string {
+  const start = new Date(iso)
+  const today = start.toDateString() === new Date().toDateString()
+  return start.toLocaleString([], {
+    dateStyle: today ? undefined : 'short',
+    timeStyle: 'short',
+  })
 }

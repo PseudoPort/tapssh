@@ -1,30 +1,49 @@
 import { useEffect, useState } from 'react'
-import { db, getPreferences } from '../lib/db'
-import type { KnownHost, UserPreferences } from '@tapssh/shared'
+import { db } from '../lib/db'
+import { endAllSessions, GRACE_PERIOD } from '../lib/session-storage'
+import { useConnectStore } from '../store/connect'
+import { useDraftsStore } from '../store/drafts'
+import { useSessionStore } from '../store/session'
+import { FONT_MAX, FONT_MIN, useUIStore } from '../store/ui'
+import type { KnownHost } from '@tapssh/shared'
 
 export function SettingsScreen() {
-  const [prefs, setPrefs] = useState<UserPreferences | null>(null)
   const [profileCount, setProfileCount] = useState(0)
   const [historyCount, setHistoryCount] = useState(0)
   const [knownHosts, setKnownHosts] = useState<KnownHost[]>([])
+  const terminalFontSize = useUIStore((s) => s.terminalFontSize)
+  const setTerminalFontSize = useUIStore((s) => s.setTerminalFontSize)
+  const editorFontSize = useUIStore((s) => s.editorFontSize)
+  const setEditorFontSize = useUIStore((s) => s.setEditorFontSize)
 
   useEffect(() => {
     void reload()
   }, [])
 
   async function reload() {
-    setPrefs(await getPreferences())
     setProfileCount(await db.profiles.count())
     setHistoryCount(await db.history.count())
     setKnownHosts(await db.knownHosts.orderBy('lastSeenAt').reverse().toArray())
   }
 
   async function clearAll() {
-    if (!confirm('Erase all saved server profiles, history, and trusted hosts on this device?')) return
+    const question =
+      'Erase all saved servers, history, trusted hosts and unsaved edits on this device? ' +
+      'This also ends your running SSH sessions.'
+    if (!confirm(question)) return
+    const ending = endAllSessions()
+    useSessionStore.getState().clear()
+    useDraftsStore.getState().dropAllDrafts()
+    useConnectStore.getState().clearForm()
     await db.profiles.clear()
     await db.history.clear()
     await db.knownHosts.clear()
     await reload()
+    if (!(await ending)) {
+      alert(
+        `Erased. TapSSH could not be reached, though, so your sessions go on for up to ${GRACE_PERIOD}.`,
+      )
+    }
   }
 
   async function forgetHost(id: string) {
@@ -34,13 +53,13 @@ export function SettingsScreen() {
   }
 
   return (
-    <div className="safe-top mx-auto max-w-xl space-y-6 overflow-y-auto px-4 py-6">
+    <div className="safe-top mx-auto h-full max-w-xl space-y-6 overflow-y-auto px-4 py-6">
       <h1 className="text-2xl font-semibold tracking-tight">Settings</h1>
 
       <section className="tap-card space-y-3 p-4">
         <h2 className="text-base font-semibold">Local data</h2>
         <p className="text-sm text-[var(--tap-text-mute)]">
-          Profiles: {profileCount} · History: {historyCount} · Trusted hosts: {knownHosts.length}
+          Profiles: {profileCount} · Logins recorded: {historyCount} · Trusted hosts: {knownHosts.length}
         </p>
         <button type="button" className="tap-btn" onClick={clearAll}>
           Erase local data
@@ -79,14 +98,48 @@ export function SettingsScreen() {
         )}
       </section>
 
-      {prefs && (
-        <section className="tap-card space-y-2 p-4 text-sm">
-          <h2 className="text-base font-semibold">Preferences</h2>
-          <pre className="overflow-x-auto rounded bg-black/30 p-2 text-xs">
-            {JSON.stringify(prefs, null, 2)}
-          </pre>
-        </section>
-      )}
+      <section className="tap-card space-y-2 p-4">
+        <h2 className="text-base font-semibold">Text size</h2>
+        <FontSizeRow label="Terminal" size={terminalFontSize} onChange={setTerminalFontSize} />
+        <FontSizeRow label="Editor" size={editorFontSize} onChange={setEditorFontSize} />
+      </section>
+    </div>
+  )
+}
+
+function FontSizeRow({
+  label,
+  size,
+  onChange,
+}: {
+  label: string
+  size: number
+  onChange: (n: number) => void
+}) {
+  return (
+    <div className="flex items-center justify-between gap-3 text-sm">
+      <span>{label}</span>
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          className="tap-btn min-w-11 disabled:opacity-40"
+          aria-label={`Smaller ${label.toLowerCase()} text`}
+          disabled={size <= FONT_MIN}
+          onClick={() => onChange(size - 1)}
+        >
+          −
+        </button>
+        <span className="w-12 text-center font-mono">{size}px</span>
+        <button
+          type="button"
+          className="tap-btn min-w-11 disabled:opacity-40"
+          aria-label={`Larger ${label.toLowerCase()} text`}
+          disabled={size >= FONT_MAX}
+          onClick={() => onChange(size + 1)}
+        >
+          +
+        </button>
+      </div>
     </div>
   )
 }

@@ -1,8 +1,10 @@
 // Cloudflare Worker entry — TapSSH backend.
 // Hono app + Durable Object SSHSession ported from spike 008.
 
-import { Hono } from 'hono'
-import { SSHSession } from './do/ssh-session.js'
+import { Hono, type Context } from 'hono'
+import type { CreateSessionRequest } from '@tapssh/shared'
+import { SSHSession, type CreateBody } from './do/ssh-session.js'
+import { checkHost } from './lib/host-guard.js'
 
 export { SSHSession }
 
@@ -17,6 +19,15 @@ interface Env {
 }
 
 const app = new Hono<{ Bindings: Env }>()
+
+/** The session named in the URL, or null when the id is not one of ours. */
+function findSession(c: Context<{ Bindings: Env }>): DurableObjectStub | null {
+  try {
+    return c.env.SSH_SESSION.get(c.env.SSH_SESSION.idFromString(c.req.param('id')!))
+  } catch {
+    return null
+  }
+}
 
 app.get('/api/health', (c) =>
   c.json({ ok: true, service: 'tapssh-worker', version: '0.1.0' }),
@@ -39,32 +50,32 @@ app.post('/api/sessions', async (c) => {
     }
   }
 
-  const body = await c.req.json<{
-    host: string
-    port: number
-    username: string
-    password?: string
-    privateKey?: string
-    passphrase?: string
-    graceMs?: number
-  }>()
-  if (!body?.host || !body?.username || typeof body?.port !== 'number') {
+  const body = await c.req.json<Partial<CreateSessionRequest> | null>().catch(() => null)
+  if (!body) return c.json({ ok: false, error: 'invalid JSON' }, 400)
+  const { host, port, username } = body
+  if (!isText(host) || !isText(username) || typeof port !== 'number') {
     return c.json({ ok: false, error: 'missing host/port/username' }, 400)
   }
-  if (body.port < 1 || body.port > 65535) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
     return c.json({ ok: false, error: 'invalid port' }, 400)
   }
-  // Basic hostname guard — block obvious internal targets in case someone
-  // tries to use the public worker as a proxy into Cloudflare's own infra.
-  if (isBlockedHost(body.host)) {
-    return c.json({ ok: false, error: 'host blocked' }, 400)
+  const check = checkHost(host)
+  if (!check.ok) return c.json({ ok: false, error: check.error }, 400)
+
+  const { password, privateKey, passphrase } = body
+  const create: CreateBody = {
+    host,
+    address: check.host,
+    port,
+    username,
+    password,
+    privateKey,
+    passphrase,
   }
   const id = c.env.SSH_SESSION.newUniqueId()
-  const stub = c.env.SSH_SESSION.get(id)
-  const resp = await stub.fetch('https://do/create', {
+  const resp = await c.env.SSH_SESSION.get(id).fetch('https://do/create', {
     method: 'POST',
-    body: JSON.stringify(body),
-    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(create),
   })
   const data = await resp.json<any>()
   if (!data?.ok) return c.json(data, resp.status as any)
@@ -72,30 +83,26 @@ app.post('/api/sessions', async (c) => {
 })
 
 app.get('/ws/session/:id', async (c) => {
-  const idParam = c.req.param('id')
-  let id
-  try {
-    id = c.env.SSH_SESSION.idFromString(idParam)
-  } catch {
-    return c.json({ ok: false, error: 'invalid session id' }, 400)
-  }
-  const stub = c.env.SSH_SESSION.get(id)
-  return stub.fetch('https://do/attach', {
+  const session = findSession(c)
+  if (!session) return c.json({ ok: false, error: 'invalid session id' }, 400)
+  return session.fetch('https://do/attach' + new URL(c.req.url).search, {
     headers: { Upgrade: c.req.header('Upgrade') || '' },
   })
 })
 
 app.get('/api/sessions/:id/state', async (c) => {
-  const idParam = c.req.param('id')
-  let id
-  try {
-    id = c.env.SSH_SESSION.idFromString(idParam)
-  } catch {
-    return c.json({ ok: false, error: 'invalid session id' }, 400)
-  }
-  const stub = c.env.SSH_SESSION.get(id)
-  return stub.fetch('https://do/state')
+  const session = findSession(c)
+  if (!session) return c.json({ ok: false, error: 'invalid session id' }, 400)
+  return session.fetch('https://do/state')
 })
+
+app.post('/api/sessions/:id/disconnect', async (c) => {
+  const session = findSession(c)
+  if (!session) return c.json({ ok: false, error: 'invalid session id' }, 400)
+  return session.fetch('https://do/disconnect', { method: 'POST' })
+})
+
+app.all('/api/*', (c) => c.json({ ok: false, error: 'not found' }, 404))
 
 // Fallthrough: serve static SPA from ASSETS, but don't pretend missing
 // /assets/<hash> chunks are HTML. If a hashed asset 404s, return 404 so the
@@ -114,23 +121,13 @@ app.all('*', async (c) => {
     })
   }
 
-  // SPA fallback for non-asset paths (deep links like /settings).
-  const indexUrl = new URL('/index.html', url)
-  return c.env.ASSETS.fetch(new Request(indexUrl.toString(), c.req.raw))
+  // SPA fallback for non-asset paths (deep links like /settings). Ask for `/`:
+  // the assets binding answers `/index.html` with a redirect.
+  return c.env.ASSETS.fetch(new Request(new URL('/', url).toString(), c.req.raw))
 })
 
-function isBlockedHost(host: string): boolean {
-  const lower = host.trim().toLowerCase()
-  if (!lower) return true
-  if (lower === 'localhost' || lower === '127.0.0.1' || lower === '::1') return true
-  // Block 169.254.* (link-local / metadata), 10.* private, 192.168.* private,
-  // 172.16-31.*. Targeting these would be a blunt SSRF attempt.
-  if (/^169\.254\./.test(lower)) return true
-  if (/^10\./.test(lower)) return true
-  if (/^192\.168\./.test(lower)) return true
-  if (/^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(lower)) return true
-  if (lower.endsWith('.internal') || lower.endsWith('.local')) return true
-  return false
+function isText(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== ''
 }
 
 export default app

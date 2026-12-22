@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type MouseEvent } from 'react'
 
 type HelperKey = {
   label: string
@@ -45,21 +45,30 @@ const SYMBOL_KEYS: HelperKey[] = [
 ]
 
 export interface KeyHelperBarProps {
-  onSend: (data: string) => void
-  /** Called after a key is pressed so the terminal can re-focus its hidden input. */
-  onAfterPress?: () => void
+  /** False while there is no connection, so that nobody types into the void. */
+  enabled: boolean
+  onKey: (data: string) => void
+  onPaste: (text: string) => void
 }
 
-export function KeyHelperBar({ onSend, onAfterPress }: KeyHelperBarProps) {
+/**
+ * Pressing a button would take the focus from the terminal, and the on-screen
+ * keyboard with it. The buttons act on click rather than on touch, because a
+ * finger that lands on one may be about to scroll the bar.
+ */
+const keepFocus = (e: MouseEvent) => e.preventDefault()
+
+export function KeyHelperBar({ enabled, onKey, onPaste }: KeyHelperBarProps) {
   const [pasting, setPasting] = useState(false)
   const [pasteError, setPasteError] = useState<string | null>(null)
 
-  const trigger = (data: string) => {
-    onSend(data)
-    onAfterPress?.()
+  // Not with `disabled`: tapping a disabled button closes the on-screen keyboard.
+  const press = (data: string) => {
+    if (enabled) onKey(data)
   }
 
   const handlePaste = async () => {
+    if (!enabled) return
     setPasteError(null)
     if (!navigator.clipboard?.readText) {
       setPasteError('clipboard API unavailable')
@@ -68,7 +77,7 @@ export function KeyHelperBar({ onSend, onAfterPress }: KeyHelperBarProps) {
     setPasting(true)
     try {
       const text = await navigator.clipboard.readText()
-      if (text) trigger(text)
+      if (text) onPaste(text)
     } catch (err: any) {
       setPasteError(err?.message ?? 'paste denied')
     } finally {
@@ -82,31 +91,30 @@ export function KeyHelperBar({ onSend, onAfterPress }: KeyHelperBarProps) {
         <div className="px-3 py-1 text-[11px] text-rose-300">paste failed: {pasteError}</div>
       )}
       <div
-        className="flex items-center gap-1.5 overflow-x-auto px-2 py-1.5"
+        className={`flex items-center gap-1.5 overflow-x-auto px-2 py-1.5 transition-opacity ${enabled ? '' : 'opacity-40'}`}
         style={{ WebkitOverflowScrolling: 'touch', scrollbarWidth: 'none' }}
         role="toolbar"
         aria-label="Mobile helper keys"
+        aria-disabled={!enabled}
       >
         {NAV_KEYS.map((k) => (
-          <KeyButton key={`nav-${k.label}`} k={k} onTrigger={trigger} />
+          <KeyButton key={`nav-${k.label}`} k={k} onPress={press} />
         ))}
         <Divider />
         {CTRL_KEYS.map((k) => (
-          <KeyButton key={`ctrl-${k.label}`} k={k} onTrigger={trigger} />
+          <KeyButton key={`ctrl-${k.label}`} k={k} onPress={press} />
         ))}
         <Divider />
         {SYMBOL_KEYS.map((k) => (
-          <KeyButton key={`sym-${k.label}`} k={k} onTrigger={trigger} />
+          <KeyButton key={`sym-${k.label}`} k={k} onPress={press} />
         ))}
         <Divider />
         <button
           type="button"
           disabled={pasting}
-          onPointerDown={(e) => {
-            e.preventDefault()
-            void handlePaste()
-          }}
-          className="shrink-0 select-none rounded-md border border-sky-700 bg-sky-900/40 px-3 py-1.5 text-sm font-medium text-sky-100 transition-colors active:bg-sky-800/60 disabled:opacity-50"
+          onMouseDown={keepFocus}
+          onClick={() => void handlePaste()}
+          className="shrink-0 touch-manipulation select-none rounded-md border border-sky-700 bg-sky-900/40 px-3 py-1.5 text-sm font-medium text-sky-100 transition-colors active:bg-sky-800/60 disabled:opacity-50"
           aria-label="Paste from clipboard"
         >
           {pasting ? '…' : '📋 Paste'}
@@ -116,7 +124,7 @@ export function KeyHelperBar({ onSend, onAfterPress }: KeyHelperBarProps) {
   )
 }
 
-function KeyButton({ k, onTrigger }: { k: HelperKey; onTrigger: (data: string) => void }) {
+function KeyButton({ k, onPress }: { k: HelperKey; onPress: (data: string) => void }) {
   const variantClass =
     k.variant === 'danger'
       ? 'border-rose-700/60 bg-rose-950/30 text-rose-100 active:bg-rose-900/60'
@@ -127,11 +135,9 @@ function KeyButton({ k, onTrigger }: { k: HelperKey; onTrigger: (data: string) =
     <button
       type="button"
       tabIndex={-1}
-      onPointerDown={(e) => {
-        e.preventDefault()
-        onTrigger(k.data)
-      }}
-      className={`shrink-0 select-none rounded-md border px-3 py-1.5 text-sm transition-colors ${
+      onMouseDown={keepFocus}
+      onClick={() => onPress(k.data)}
+      className={`shrink-0 touch-manipulation select-none rounded-md border px-3 py-1.5 text-sm transition-colors ${
         k.wide ? 'min-w-[3.5rem]' : 'min-w-[2.5rem]'
       } ${variantClass}`}
       aria-label={k.label}

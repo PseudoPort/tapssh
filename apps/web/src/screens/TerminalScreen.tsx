@@ -1,566 +1,332 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import type { ClientMessage, HostKeyFingerprint, KnownHost, ServerMessage } from '@tapssh/shared'
+import { useEffect, useRef, useState } from 'react'
+import type { FitAddon } from '@xterm/addon-fit'
+import type { Terminal } from '@xterm/xterm'
+import type { HostKeyFingerprint, KnownHost } from '@tapssh/shared'
+import { HostFingerprintDialog } from '../components/HostFingerprintDialog'
+import { KeyHelperBar } from '../components/KeyHelperBar'
+import { base64ToBytes } from '../lib/base64'
+import { checkHostTrust, trustHost, type HostTrustDecision } from '../lib/known-hosts'
+import { basename } from '../lib/path'
+import { describeEnd, endSession, GRACE_PERIOD, STILL_RUNNING } from '../lib/session-storage'
+import { recoverFromStaleBuild } from '../lib/stale-build'
+import { TerminalInput } from '../lib/terminal-input'
+import { TerminalLink, type LinkState } from '../lib/terminal-link'
+import { enableZoom } from '../lib/terminal-zoom'
+import { onWake } from '../lib/wake'
+import { reloadPage, useDraftsStore } from '../store/drafts'
 import { useSessionStore } from '../store/session'
 import { useUIStore } from '../store/ui'
-import { KeyHelperBar } from '../components/KeyHelperBar'
-import { HostFingerprintDialog } from '../components/HostFingerprintDialog'
-import { checkHostTrust, trustHost } from '../lib/known-hosts'
-function fitTerminal(rows: number, cols: number) {
-  return { rows: Math.max(8, rows), cols: Math.max(20, cols) }
+
+interface HostPrompt {
+  fingerprint: HostKeyFingerprint
+  knownHost: KnownHost | null
+  mismatch: boolean
+  expiresInMs: number
 }
 
-export function TerminalScreen() {
-  const sessionId = useSessionStore((s) => s.sessionId)
+export function TerminalScreen({ sessionId }: { sessionId: string }) {
   const status = useSessionStore((s) => s.status)
-  const setStatus = useSessionStore((s) => s.setStatus)
+  const closedReason = useSessionStore((s) => s.closedReason)
   const serverLabel = useSessionStore((s) => s.serverLabel)
-  const resumedFrames = useSessionStore((s) => s.resumedFrames)
-  const setResumedFrames = useSessionStore((s) => s.setResumedFrames)
+  const target = useSessionStore((s) => s.target)
+  const setStatus = useSessionStore((s) => s.setStatus)
   const clearSession = useSessionStore((s) => s.clear)
-  const initialFontSize = useUIStore((s) => s.terminalFontSize)
-  const setTerminalFontSize = useUIStore((s) => s.setTerminalFontSize)
+  const setScreen = useUIStore((s) => s.setScreen)
+  const visible = useUIStore((s) => s.screen === 'terminal')
+  const fontSize = useUIStore((s) => s.terminalFontSize)
 
-  const containerRef = useRef<HTMLDivElement | null>(null)
-  const xtermRef = useRef<{ terminal: any; fit: any } | null>(null)
-  const wsRef = useRef<WebSocket | null>(null)
-  const sendRef = useRef<((m: ClientMessage) => void) | null>(null)
-  const [bootError, setBootError] = useState<string | null>(null)
-  const [ready, setReady] = useState(false)
-  const [sessionGone, setSessionGone] = useState(false)
-  const [sessionGoneReason, setSessionGoneReason] = useState<string | null>(null)
-  const [disconnected, setDisconnected] = useState(false)
-  const reconnectFnRef = useRef<(() => void) | null>(null)
-  const [hostPrompt, setHostPrompt] = useState<{
-    fingerprint: HostKeyFingerprint
-    knownHost: KnownHost | null
-    mismatch: boolean
-    expiresInMs: number
+  const hostRef = useRef<HTMLDivElement | null>(null)
+  const [terminal, setTerminal] = useState<{
+    term: Terminal
+    fit: FitAddon
+    link: TerminalLink
+    input: TerminalInput
   } | null>(null)
+  const [bootError, setBootError] = useState<string | null>(null)
+  const [linkState, setLinkState] = useState<LinkState>('connecting')
+  const [reattached, setReattached] = useState(false)
+  const [hostPrompt, setHostPrompt] = useState<HostPrompt | null>(null)
+  const [disconnecting, setDisconnecting] = useState(false)
 
   useEffect(() => {
-    if (!sessionId || !containerRef.current) return
     let cancelled = false
+    let close = () => {}
 
     ;(async () => {
-      try {
-        const [{ Terminal }, { FitAddon }] = await Promise.all([
-          import('@xterm/xterm'),
-          import('@xterm/addon-fit'),
-        ])
-        await import('@xterm/xterm/css/xterm.css')
+      const [{ Terminal }, { FitAddon }] = await Promise.all([
+        import('@xterm/xterm'),
+        import('@xterm/addon-fit'),
+        import('@xterm/xterm/css/xterm.css'),
+      ])
+      if (cancelled || !hostRef.current) return
+      const term = new Terminal({
+        cursorBlink: true,
+        fontFamily: 'ui-monospace, "JetBrains Mono", Menlo, monospace',
+        fontSize: useUIStore.getState().terminalFontSize,
+        theme: {
+          background: '#0b0f17',
+          foreground: '#e5e7eb',
+          cursor: '#38bdf8',
+          black: '#0b0f17',
+        },
+        allowProposedApi: true,
+      })
+      const fit = new FitAddon()
+      term.loadAddon(fit)
+      term.open(hostRef.current)
+      fit.fit()
 
-        if (cancelled || !containerRef.current) return
-        const term = new Terminal({
-          cursorBlink: true,
-          fontFamily: 'ui-monospace, "JetBrains Mono", Menlo, monospace',
-          fontSize: initialFontSize,
-          theme: {
-            background: '#0b0f17',
-            foreground: '#e5e7eb',
-            cursor: '#38bdf8',
-            black: '#0b0f17',
-          },
-          allowProposedApi: true,
+      const link = new TerminalLink(sessionId, {
+        onState: (state) => {
+          setLinkState(state)
+          if (state === 'open') {
+            // Starts the shell the first time, and only tells our size after that.
+            link.send({ type: 'shell.start', rows: term.rows, cols: term.cols })
+          } else {
+            setHostPrompt(null) // Asked again when we are back.
+          }
+        },
+        onMessage: (msg) => {
+          switch (msg.type) {
+            case 'status':
+              setStatus(msg.status)
+              if (msg.status !== 'verifying-host') setHostPrompt(null)
+              break
+            case 'host.fingerprint':
+              void askAboutHost(msg.fingerprint, msg.expiresInMs)
+              break
+            case 'terminal.opened':
+              term.focus()
+              break
+            case 'resumed':
+              if (msg.reset) {
+                input.replaying = true
+                term.write('\x1bc') // Full reset, in order with the output.
+              }
+              setReattached(true)
+              break
+            case 'terminal.output': {
+              const bytes = base64ToBytes(msg.data)
+              term.write(bytes, () => link.drawn(bytes.length))
+              break
+            }
+            case 'terminal.live':
+              // The callback runs once everything before it has been drawn.
+              term.write('', () => {
+                if (input.replaying && term.buffer.active.type === 'alternate') redraw()
+                input.replaying = false
+              })
+              break
+            case 'error':
+              term.write(`\r\n\x1b[31m[error] ${msg.message}\x1b[0m\r\n`)
+              break
+            case 'terminal.close':
+              term.write(
+                `\r\n\x1b[33m[shell closed, exit ${msg.code ?? msg.signal}]\x1b[0m\r\n`,
+              )
+              break
+          }
+        },
+        onEnd: (reason) => {
+          setHostPrompt(null)
+          setStatus('closed', reason)
+        },
+      })
+      const input = new TerminalInput(term, link)
+
+      const askAboutHost = async (fingerprint: HostKeyFingerprint, expiresInMs: number) => {
+        const decision = await checkHostTrust(fingerprint).catch(
+          (): HostTrustDecision => ({ kind: 'unknown' }),
+        )
+        if (decision.kind === 'match') return link.send({ type: 'host.trust' })
+        setHostPrompt({
+          fingerprint,
+          knownHost: decision.kind === 'mismatch' ? decision.known : null,
+          mismatch: decision.kind === 'mismatch',
+          expiresInMs,
         })
-        const fit = new FitAddon()
-        term.loadAddon(fit)
-        term.open(containerRef.current)
-        try { fit.fit() } catch {}
-        xtermRef.current = { terminal: term, fit }
-
-        const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
-        const wsUrl = `${proto}//${location.host}/ws/session/${sessionId}`
-
-        // ── Connection lifecycle ──
-        // Strategy: NO auto-reconnect. Mobile browsers suspend WebSockets
-        // aggressively, so we keep app-level keepalive while connected and
-        // surface a manual "Reconnect" banner the moment the WS drops. The
-        // Durable Object now keeps the SSH session alive for 24h on detach,
-        // so manually reattaching is enough to resume — buffered output is
-        // replayed automatically.
-        const PING_MS = 25_000
-        let pingTimer: ReturnType<typeof setInterval> | null = null
-        let everReady = false
-
-        const clearPing = () => {
-          if (pingTimer) {
-            clearInterval(pingTimer)
-            pingTimer = null
-          }
-        }
-
-        const giveUp = (reason: string) => {
-          if (cancelled) return
-          clearPing()
-          reconnectFnRef.current = null
-          setDisconnected(false)
-          setStatus('closed')
-          setSessionGone(true)
-          setSessionGoneReason(reason)
-        }
-
-        const handleDrop = async () => {
-          if (cancelled) return
-          clearPing()
-          // Probe worker for canonical state. If session is dead, show
-          // "Session ended" — otherwise ask the user to reconnect manually.
-          try {
-            const resp = await fetch(`/api/sessions/${sessionId}/state`)
-            if (resp.status === 404 || resp.status === 410) {
-              giveUp('session no longer exists on server')
-              return
-            }
-            if (resp.ok) {
-              const data = (await resp.json()) as {
-                status?: string
-                closedReason?: string | null
-              }
-              if (data.status === 'closed') {
-                giveUp(data.closedReason || 'session closed')
-                return
-              }
-            }
-          } catch {
-            // Probe failed — likely offline. Surface manual reconnect anyway.
-          }
-          setDisconnected(true)
-        }
-
-        const connect = () => {
-          if (cancelled) return
-          const ws = new WebSocket(wsUrl)
-          wsRef.current = ws
-          ws.binaryType = 'arraybuffer'
-
-          const send = (m: ClientMessage) => {
-            if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(m))
-          }
-          sendRef.current = send
-
-          ws.addEventListener('open', () => {
-            const { rows, cols } = fitTerminal(term.rows, term.cols)
-            // shell.start is idempotent server-side — it's a no-op if the
-            // shell stream already exists from a previous attach. Sending it
-            // here covers the first-attach case without breaking reattach.
-            send({ type: 'shell.start', rows, cols })
-            // Resize too, so the server picks up any layout changes that
-            // happened while we were disconnected (rotated phone, etc.).
-            send({ type: 'terminal.resize', rows, cols })
-            setReady(true)
-            setDisconnected(false)
-            everReady = true
-            // App-level keepalive. Without this, idle WS gets reaped by the
-            // edge after ~100s and the user sees a sudden disconnect.
-            clearPing()
-            pingTimer = setInterval(() => {
-              if (ws.readyState === WebSocket.OPEN) {
-                send({ type: 'ping' })
-              }
-            }, PING_MS)
-          })
-
-          ws.addEventListener('message', (ev) => {
-            let msg: ServerMessage
-            try { msg = JSON.parse(typeof ev.data === 'string' ? ev.data : '') as ServerMessage }
-            catch { return }
-            switch (msg.type) {
-              case 'status':
-                setStatus(msg.status)
-                break
-              case 'host.fingerprint': {
-                const fp = msg.fingerprint
-                const expiresInMs = msg.expiresInMs
-                void (async () => {
-                  const decision = await checkHostTrust(fp)
-                  if (decision.kind === 'match') {
-                    send({ type: 'host.trust' })
-                    setHostPrompt(null)
-                    return
-                  }
-                  setHostPrompt({
-                    fingerprint: fp,
-                    knownHost: decision.kind === 'mismatch' ? decision.known : null,
-                    mismatch: decision.kind === 'mismatch',
-                    expiresInMs,
-                  })
-                })()
-                break
-              }
-              case 'terminal.opened':
-                term.focus()
-                // Force a fit + scrollToBottom on the next animation frame
-                // — after a reattach the xterm viewport can be left in a
-                // weird offset state that visually overlaps the helper bar.
-                requestAnimationFrame(() => {
-                  try {
-                    xtermRef.current?.fit.fit()
-                    term.scrollToBottom()
-                  } catch {}
-                })
-                break
-              case 'resumed':
-                setResumedFrames(msg.frames)
-                // The worker streams the buffered frames immediately after
-                // this event. Wait a tick for them to flush, then refit and
-                // pin the viewport to the bottom so the prompt sits cleanly
-                // above the helper bar instead of behind it.
-                setTimeout(() => {
-                  try {
-                    xtermRef.current?.fit.fit()
-                    term.scrollToBottom()
-                  } catch {}
-                }, 120)
-                break
-              case 'terminal.output': {
-                const bytes = atob(msg.data)
-                const u8 = new Uint8Array(bytes.length)
-                for (let i = 0; i < bytes.length; i++) u8[i] = bytes.charCodeAt(i)
-                term.write(u8)
-                break
-              }
-              case 'pong':
-                // Keepalive ack — nothing to do, just proves the link is alive.
-                break
-              case 'error':
-                term.write(`\r\n\x1b[31m[error] ${msg.message}\x1b[0m\r\n`)
-                break
-              case 'terminal.close':
-                term.write(`\r\n\x1b[33m[shell closed, exit ${msg.code}]\x1b[0m\r\n`)
-                break
-            }
-          })
-
-          ws.addEventListener('close', (ev) => {
-            clearPing()
-            if (cancelled) {
-              // Component is unmounting (tab navigation, refresh, etc.).
-              // Do NOT touch the session store — the Durable Object is still
-              // alive in its grace window.
-              return
-            }
-            setReady(false)
-            // Genuine server-side teardown: DO calls ws.close(1000, reason)
-            // when SSH dies (grace-expired, ssh-error, host-rejected, exit).
-            // No retry — the session is actually gone.
-            if (ev.code === 1000 && ev.reason && ev.reason !== '') {
-              giveUp(ev.reason)
-              return
-            }
-            // Worker said "session closed" / "invalid id" via 410 / 400 on
-            // the upgrade. The browser surfaces that as code 1006 + no
-            // reason, so we probe to differentiate.
-            void handleDrop()
-          })
-
-          ws.addEventListener('error', () => {
-            if (cancelled) return
-            setReady(false)
-            // Don't trigger handleDrop here — `close` always fires after
-            // `error`, and we don't want to double-handle.
-          })
-        }
-
-        reconnectFnRef.current = () => {
-          if (cancelled) return
-          if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) return
-          setDisconnected(false)
-          connect()
-        }
-        connect()
-
-        // Network-state hooks: only auto-reconnect on these specific
-        // foreground events, never on a timer. The user remains in control —
-        // if they want to reconnect manually, they tap the banner button.
-        const onOnline = () => {
-          if (cancelled) return
-          if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) return
-          setDisconnected(false)
-          connect()
-        }
-        const onVisibility = () => {
-          if (document.visibilityState === 'visible') onOnline()
-        }
-        window.addEventListener('online', onOnline)
-        document.addEventListener('visibilitychange', onVisibility)
-
-        // Note: handlers below use sendRef.current rather than a closed-over
-        // `send` because the WebSocket is recreated on each reconnect. The
-        // ref is updated inside `connect()` to always point at the live ws.
-        term.onData((d: string) => {
-          sendRef.current?.({ type: 'terminal.input', data: btoa(d) })
-        })
-
-        const onResize = () => {
-          if (!xtermRef.current) return
-          try {
-            xtermRef.current.fit.fit()
-            sendRef.current?.({
-              type: 'terminal.resize',
-              rows: term.rows,
-              cols: term.cols,
-            })
-          } catch {}
-        }
-        window.addEventListener('resize', onResize)
-        // VisualViewport fires when the on-screen keyboard pops up/down.
-        // We refit the terminal on a microdelay so xterm sees the new
-        // container size after the layout has reflowed.
-        const onViewportResize = () => {
-          requestAnimationFrame(onResize)
-        }
-        window.visualViewport?.addEventListener('resize', onViewportResize)
-
-        // ── Pinch-to-zoom font size ──
-        // xterm.js has no built-in pinch zoom. We track 2-finger distance,
-        // map the ratio to font-size changes, and re-flow with FitAddon.
-        // Constraints: fontSize 9–28 px, debounced resize broadcast to SSH.
-        // Final size persists via the UI store so it survives tab switches.
-        const FONT_MIN = 9
-        const FONT_MAX = 28
-        let pinchStartDist = 0
-        let pinchStartFont = initialFontSize
-        let pinchActive = false
-        let resizeDebounce: ReturnType<typeof setTimeout> | null = null
-
-        const distance = (a: Touch, b: Touch) => {
-          const dx = a.clientX - b.clientX
-          const dy = a.clientY - b.clientY
-          return Math.sqrt(dx * dx + dy * dy)
-        }
-
-        const broadcastResize = () => {
-          try {
-            xtermRef.current?.fit.fit()
-            const t = xtermRef.current?.terminal
-            if (t) sendRef.current?.({ type: 'terminal.resize', rows: t.rows, cols: t.cols })
-          } catch {}
-        }
-
-        const onTouchStart = (ev: TouchEvent) => {
-          if (ev.touches.length === 2) {
-            pinchActive = true
-            pinchStartDist = distance(ev.touches[0]!, ev.touches[1]!)
-            pinchStartFont = (term.options as any).fontSize ?? initialFontSize
-            ev.preventDefault()
-          }
-        }
-
-        const onTouchMove = (ev: TouchEvent) => {
-          if (!pinchActive || ev.touches.length !== 2) return
-          ev.preventDefault()
-          const d = distance(ev.touches[0]!, ev.touches[1]!)
-          if (pinchStartDist <= 0) return
-          const ratio = d / pinchStartDist
-          const next = Math.round(
-            Math.max(FONT_MIN, Math.min(FONT_MAX, pinchStartFont * ratio)),
-          )
-          if (next !== (term.options as any).fontSize) {
-            term.options.fontSize = next
-            // fit() is cheap; SSH resize is the expensive part — debounce.
-            try { xtermRef.current?.fit.fit() } catch {}
-            if (resizeDebounce) clearTimeout(resizeDebounce)
-            resizeDebounce = setTimeout(broadcastResize, 120)
-          }
-        }
-
-        const onTouchEnd = (ev: TouchEvent) => {
-          if (pinchActive && ev.touches.length < 2) {
-            pinchActive = false
-            // Final commit so server knows the new geometry even if the user
-            // ended the gesture exactly at a pixel boundary.
-            broadcastResize()
-            const finalSize = (term.options as any).fontSize ?? initialFontSize
-            setTerminalFontSize(finalSize)
-          }
-        }
-
-        const host = containerRef.current
-        if (host) {
-          host.addEventListener('touchstart', onTouchStart, { passive: false })
-          host.addEventListener('touchmove', onTouchMove, { passive: false })
-          host.addEventListener('touchend', onTouchEnd)
-          host.addEventListener('touchcancel', onTouchEnd)
-        }
-
-        // ── Ctrl/Cmd + wheel zoom (desktop / external keyboards) ──
-        const onWheel = (ev: WheelEvent) => {
-          if (!(ev.ctrlKey || ev.metaKey)) return
-          ev.preventDefault()
-          const cur = (term.options as any).fontSize ?? initialFontSize
-          const next = Math.max(
-            FONT_MIN,
-            Math.min(FONT_MAX, cur + (ev.deltaY > 0 ? -1 : 1)),
-          )
-          if (next !== cur) {
-            term.options.fontSize = next
-            try { xtermRef.current?.fit.fit() } catch {}
-            if (resizeDebounce) clearTimeout(resizeDebounce)
-            resizeDebounce = setTimeout(() => {
-              broadcastResize()
-              setTerminalFontSize(next)
-            }, 120)
-          }
-        }
-        if (host) host.addEventListener('wheel', onWheel, { passive: false })
-
-        ;(term as any)._tap_cleanup = () => {
-          window.removeEventListener('resize', onResize)
-          window.visualViewport?.removeEventListener('resize', onViewportResize)
-          window.removeEventListener('online', onOnline)
-          document.removeEventListener('visibilitychange', onVisibility)
-          clearPing()
-          if (host) {
-            host.removeEventListener('touchstart', onTouchStart)
-            host.removeEventListener('touchmove', onTouchMove)
-            host.removeEventListener('touchend', onTouchEnd)
-            host.removeEventListener('touchcancel', onTouchEnd)
-            host.removeEventListener('wheel', onWheel)
-          }
-          if (resizeDebounce) clearTimeout(resizeDebounce)
-        }
-      } catch (err: any) {
-        setBootError(err?.message ?? String(err))
       }
-    })()
+
+      const sendSize = () =>
+        link.send({ type: 'terminal.resize', rows: term.rows, cols: term.cols })
+
+      // Full-screen programs only send what changes, so the replay can leave
+      // holes. A different size makes them draw everything again.
+      const redraw = () => {
+        link.send({ type: 'terminal.resize', rows: term.rows - 1, cols: term.cols })
+        setTimeout(sendSize, 150)
+      }
+
+      // The keyboard slides in over many steps, and a pinch takes many too.
+      let resizeTimer: ReturnType<typeof setTimeout> | undefined
+      term.onResize(() => {
+        clearTimeout(resizeTimer)
+        resizeTimer = setTimeout(sendSize, 100)
+      })
+
+      const stopZoom = enableZoom(hostRef.current)
+      // No reconnecting on a timer: only when someone is looking, or asks.
+      const stopWaking = onWake(() => link.wake())
+
+      close = () => {
+        stopWaking()
+        stopZoom()
+        clearTimeout(resizeTimer)
+        // Only this screen lets go. The session goes on without it.
+        link.close()
+        term.dispose()
+      }
+      setTerminal({ term, fit, link, input })
+      link.connect()
+    })().catch((err) => {
+      if (!cancelled && !recoverFromStaleBuild(err)) setBootError(err?.message ?? String(err))
+    })
 
     return () => {
       cancelled = true
-      setReady(false)
-      sendRef.current = null
-      if (wsRef.current) {
-        // Important for reconnect-on-refresh: unmount/refresh must detach only.
-        // Sending `disconnect` here would intentionally tear down the Durable
-        // Object SSH session before the grace-period reattach can happen.
-        try { wsRef.current.close() } catch {}
-      }
-      if (xtermRef.current) {
-        try { (xtermRef.current.terminal as any)._tap_cleanup?.() } catch {}
-        try { xtermRef.current.terminal.dispose() } catch {}
-      }
-      xtermRef.current = null
-      wsRef.current = null
+      close()
+      setTerminal(null)
     }
-  }, [sessionId, setStatus, setResumedFrames])
+  }, [sessionId, setStatus])
 
-  const sendHelperKey = useCallback((data: string) => {
-    const send = sendRef.current
-    if (!send) return
-    // Chunk long pastes so a single huge send doesn't stall the WS.
-    const CHUNK = 1024
-    for (let i = 0; i < data.length; i += CHUNK) {
-      const slice = data.slice(i, i + CHUNK)
-      send({ type: 'terminal.input', data: btoa(unicodeToLatin1(slice)) })
-    }
-  }, [])
-
-  const refocusTerm = useCallback(() => {
-    try { xtermRef.current?.terminal.focus() } catch {}
-  }, [])
-
-  const onHostTrust = useCallback(async () => {
-    if (!hostPrompt) return
-    try { await trustHost(hostPrompt.fingerprint) } catch {}
-    sendRef.current?.({ type: 'host.trust' })
-    setHostPrompt(null)
-  }, [hostPrompt])
-
-  const onHostReject = useCallback(() => {
-    sendRef.current?.({ type: 'host.reject' })
-    setHostPrompt(null)
-  }, [])
-
-  // Auto-dismiss the "Reattached — replayed N frames" toast after a few
-  // seconds. It's nice to know it happened, not nice to keep staring at it.
+  // Only while it shows: the keyboard for another screen is no reason to resize the shell.
   useEffect(() => {
-    if (resumedFrames === null || resumedFrames === 0) return
-    const t = setTimeout(() => setResumedFrames(null), 3500)
-    return () => clearTimeout(t)
-  }, [resumedFrames, setResumedFrames])
+    if (!terminal || !visible || !hostRef.current) return
+    const { term, fit } = terminal
+    term.options.fontSize = fontSize
+    // Runs once right away, and again when the keyboard or a rotation changes the space.
+    const observer = new ResizeObserver(() => fit.fit())
+    observer.observe(hostRef.current)
+    return () => observer.disconnect()
+  }, [terminal, visible, fontSize])
 
-  if (!sessionId) {
-    return (
-      <div className="flex h-full items-center justify-center p-8 text-center text-[var(--tap-text-mute)]">
-        Open a connection from the Connect tab to start a terminal session.
-      </div>
-    )
+  useEffect(() => {
+    if (!reattached) return
+    const t = setTimeout(() => setReattached(false), 3500)
+    return () => clearTimeout(t)
+  }, [reattached])
+
+  function answerHostPrompt(trusted: boolean) {
+    if (!hostPrompt) return
+    if (trusted) {
+      trustHost(hostPrompt.fingerprint).catch((err) =>
+        console.error('could not remember the host key', err),
+      )
+    }
+    terminal?.link.send({ type: trusted ? 'host.trust' : 'host.reject' })
+    setHostPrompt(null)
   }
+
+  async function disconnect() {
+    const { drafts, dropDraft } = useDraftsStore.getState()
+    const unsaved = drafts.filter((d) => d.target === target)
+    const question =
+      unsaved.length > 0
+        ? `Disconnect from ${serverLabel} and lose your unsaved changes to ${unsaved.map((d) => basename(d.path)).join(', ')}?`
+        : `Disconnect from ${serverLabel}? This stops what is running in the terminal.`
+    if (!confirm(question)) return
+    setDisconnecting(true)
+    const done = await endSession(sessionId)
+    setDisconnecting(false)
+    if (!done) return alert(STILL_RUNNING)
+    for (const { target, path } of unsaved) dropDraft(target, path)
+    // Another session may have been opened from the Connect screen meanwhile.
+    if (useSessionStore.getState().sessionId !== sessionId) return
+    clearSession()
+    setScreen('connect')
+  }
+
+  const ended = status === 'closed'
+  const canType = linkState === 'open' && status === 'ready'
 
   return (
     <div className="relative flex h-full flex-col">
-      <header className="border-b border-[var(--tap-border)] bg-[var(--tap-bg-elev)] px-4 py-2 text-sm">
-        <div className="flex items-center justify-between">
-          <span className="font-medium">{serverLabel ?? 'session'}</span>
+      <header className="flex items-center justify-between gap-3 border-b border-[var(--tap-border)] bg-[var(--tap-bg-elev)] px-4 py-2 text-sm">
+        <span className="truncate font-medium">{serverLabel ?? 'session'}</span>
+        <div className="flex shrink-0 items-center gap-3">
           <span className="text-[var(--tap-text-mute)]">
-            {status === 'idle' ? '—' : status}
+            {ended || linkState === 'open'
+              ? status
+              : linkState === 'lost'
+                ? 'disconnected'
+                : 'connecting'}
           </span>
+          {!ended && (
+            <button
+              type="button"
+              className="rounded-md border border-[var(--tap-border)] px-3 py-1 text-xs active:bg-slate-800/40 disabled:opacity-50"
+              disabled={disconnecting}
+              onClick={() => void disconnect()}
+            >
+              {disconnecting ? 'Disconnecting…' : 'Disconnect'}
+            </button>
+          )}
         </div>
       </header>
       {bootError && (
-        <p className="m-3 rounded-md border border-rose-700 bg-rose-950/40 p-3 text-sm text-rose-200">
-          terminal failed to load: {bootError}
-        </p>
-      )}
-      {resumedFrames !== null && resumedFrames > 0 && (
-        <div className="pointer-events-none absolute left-1/2 top-12 z-30 -translate-x-1/2 rounded-full border border-sky-700/60 bg-sky-950/80 px-3 py-1 text-[11px] text-sky-100 shadow-lg backdrop-blur transition-opacity duration-500">
-          Reattached — replayed {resumedFrames} buffered frame{resumedFrames === 1 ? '' : 's'}
+        <div className="m-3 rounded-md border border-rose-700 bg-rose-950/40 p-3 text-sm text-rose-200">
+          <p className="mb-3">The terminal failed to load: {bootError}</p>
+          <button
+            type="button"
+            className="rounded-md border border-rose-500 bg-rose-900/50 px-3 py-1.5 text-xs font-medium active:bg-rose-800/60"
+            onClick={reloadPage}
+          >
+            Reload
+          </button>
         </div>
       )}
-      {disconnected && !sessionGone && (
-        <div className="mx-3 mt-2 rounded-md border border-amber-700/60 bg-amber-950/40 p-3 text-sm text-amber-100">
+      {reattached && (
+        <div className="pointer-events-none absolute left-1/2 top-12 z-30 -translate-x-1/2 rounded-full border border-sky-700/60 bg-sky-950/80 px-3 py-1 text-[11px] text-sky-100 shadow-lg backdrop-blur transition-opacity duration-500">
+          Reattached
+        </div>
+      )}
+      {linkState === 'lost' && !ended && (
+        // On top of the terminal, so that it keeps its size while we are away.
+        <div className="absolute inset-x-3 top-14 z-30 rounded-md border border-amber-700/60 bg-amber-950/90 p-3 text-sm text-amber-100">
           <p className="mb-2 font-medium">Disconnected.</p>
           <p className="mb-3 text-xs text-amber-200/80">
-            The connection from this device dropped. Your SSH session is still alive on the server — tap below to reattach.
+            The connection from this device dropped. Your SSH session goes on without it for up to{' '}
+            {GRACE_PERIOD} — tap below to reattach.
           </p>
           <button
             type="button"
             className="rounded-md border border-amber-500 bg-amber-900/50 px-3 py-1.5 text-xs font-medium text-amber-50 active:bg-amber-800/60"
-            onClick={() => reconnectFnRef.current?.()}
+            onClick={() => terminal?.link.connect()}
           >
             Reconnect
           </button>
         </div>
       )}
-      {sessionGone && (
+      {ended && (
         <div className="mx-3 mt-2 rounded-md border border-amber-700/60 bg-amber-950/40 p-3 text-sm text-amber-100">
-          <p className="mb-2 font-medium">Session ended.</p>
-          <p className="mb-3 text-xs text-amber-200/80">
-            {sessionGoneReason
-              ? `Reason: ${sessionGoneReason}.`
-              : 'The SSH connection closed (timed out, server hung up, or grace period expired).'}
-          </p>
+          <p className="mb-3 font-medium">Session ended: {describeEnd(closedReason)}</p>
           <button
             type="button"
             className="rounded-md border border-amber-500 bg-amber-900/50 px-3 py-1.5 text-xs font-medium text-amber-50 active:bg-amber-800/60"
-            onClick={() => clearSession()}
+            onClick={() => setScreen('connect')}
           >
             Start a new connection
           </button>
         </div>
       )}
-      <div ref={containerRef} className="min-h-0 flex-1 overflow-hidden bg-[var(--tap-bg)]" />
-      {ready && <KeyHelperBar onSend={sendHelperKey} onAfterPress={refocusTerm} />}
+      <div ref={hostRef} className="min-h-0 flex-1 overflow-hidden bg-[var(--tap-bg)]" />
+      {terminal && !ended && (
+        <KeyHelperBar
+          enabled={canType}
+          onKey={(data) => terminal.input.press(data)}
+          onPaste={(text) => terminal.input.paste(text)}
+        />
+      )}
       {hostPrompt && (
         <HostFingerprintDialog
           fingerprint={hostPrompt.fingerprint}
           knownHost={hostPrompt.knownHost}
           mismatch={hostPrompt.mismatch}
           expiresInMs={hostPrompt.expiresInMs}
-          onTrust={() => void onHostTrust()}
-          onReject={onHostReject}
+          onTrust={() => answerHostPrompt(true)}
+          onReject={() => answerHostPrompt(false)}
         />
       )}
     </div>
   )
-}
-
-/**
- * `btoa` only accepts Latin-1. Convert any Unicode code points >0xff to UTF-8 bytes
- * first so paste of emoji or non-ASCII characters still encodes safely.
- */
-function unicodeToLatin1(s: string): string {
-  // TextEncoder → UTF-8 bytes → binary string for btoa.
-  const bytes = new TextEncoder().encode(s)
-  let out = ''
-  for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]!)
-  return out
 }
