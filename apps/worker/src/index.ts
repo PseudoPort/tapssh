@@ -2,7 +2,6 @@
 // Hono app + Durable Object SSHSession ported from spike 008.
 
 import { Hono } from 'hono'
-import { cors } from 'hono/cors'
 import { SSHSession } from './do/ssh-session.js'
 
 export { SSHSession }
@@ -18,8 +17,6 @@ interface Env {
 }
 
 const app = new Hono<{ Bindings: Env }>()
-
-app.use('/api/*', cors({ origin: '*', allowMethods: ['GET', 'POST', 'OPTIONS'] }))
 
 app.get('/api/health', (c) =>
   c.json({ ok: true, service: 'tapssh-worker', version: '0.1.0' }),
