@@ -6,6 +6,5 @@ Shared TypeScript types for TapSSH:
 - Local-storage data models (`ServerProfile`, `ConnectionHistoryEntry`, `UserPreferences`)
 - `DEFAULT_PREFERENCES` constants
 
-This is a TS-only library. Consumers get type-only output through the
-declared `dist/` build (run `npm -w @tapssh/shared run build` once before
-typechecking the rest of the workspace).
+This is a TS-only library with no build step: it exports its TypeScript source
+directly (`src/index.ts`).

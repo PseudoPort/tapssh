@@ -55,7 +55,7 @@ Open `localhost:5173`, fill the connect form. The flow:
 
 ```bash
 npm run typecheck           # shared + worker + web
-npm run build               # builds shared + web (writes apps/web/dist)
+npm run build               # builds web (writes apps/web/dist)
 npm run deploy              # build + wrangler deploy to Cloudflare
 ```
 
