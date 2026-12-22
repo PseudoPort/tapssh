@@ -37,6 +37,11 @@ export function toSftpError(err: any): SftpError {
   )
 }
 
+/** For a tab that was opened before the last deploy, and speaks an older protocol. */
+function fromOldPage(): SftpError {
+  return new SftpError('unsupported', 'TapSSH was updated. Reload this page')
+}
+
 const MAX_READ_BYTES = 256 * 1024
 const MAX_OPEN_FILES = 16
 /** Above this, a file that is written in place is not kept in memory as a safety copy. */
@@ -139,8 +144,7 @@ export class RemoteFiles {
         await call(sftp, (done) => sftp.rmdir(request.path, done))
         return { op: 'done' }
       default:
-        // A tab that was opened before the last deploy speaks an older protocol.
-        throw new SftpError('unsupported', 'TapSSH was updated. Reload this page')
+        throw fromOldPage()
     }
   }
 
@@ -168,8 +172,9 @@ export class RemoteFiles {
     type: abstract new (...args: any[]) => T,
   ): T {
     const file = this.files.get(handle)
-    if (!(file instanceof type)) throw new SftpError('failed', 'This file is not open')
-    return file
+    if (file instanceof type) return file
+    // Version 1.0.0 had no handles. It read and wrote files by their path.
+    throw handle === undefined ? fromOldPage() : new SftpError('failed', 'This file is not open')
   }
 }
 

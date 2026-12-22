@@ -251,6 +251,23 @@ for (const how of ['disconnecting', 'leaving the shell'] as const) {
   })
 }
 
+test('a page from before an update is told to reload', async ({ server, folder }) => {
+  folder.write('file', 'original')
+  const path = folder.at('file')
+  const session = await connect(server)
+  // Version 1.0.0 named the file in every message, instead of opening it first.
+  for (const message of [
+    { type: 'sftp.read', path, encoding: 'utf8' },
+    { type: 'sftp.write', path, content: 'new', encoding: 'utf8' },
+    { type: 'sftp.posixRename', from: path, to: folder.at('other') },
+  ]) {
+    const request = session.request(message as never)
+    await expect(request, message.type).rejects.toThrow('TapSSH was updated. Reload this page')
+  }
+  expect(folder.names()).toEqual(['file'])
+  expect(folder.read('file')).toBe('original')
+})
+
 test.describe('saving works on a server that', () => {
   test('is an OpenSSH without posix-rename', async ({ startServer, folder }) => {
     folder.sh('echo old > file; chmod 600 file')
