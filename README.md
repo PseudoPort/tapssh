@@ -33,6 +33,7 @@ apps/
 packages/
   shared/      WebSocket protocol + IndexedDB models
 patches/       patch-package patches for ssh2 / cpu-features
+tests/         Tests of the worker and the app against a real SSH server
 spikes/        Historical feasibility spikes (001-008), kept for reference
 ```
 
@@ -51,10 +52,18 @@ Open `localhost:5173`, fill the connect form. The flow:
 3. The host fingerprint is broadcast — auto-trusted if it matches a stored known host, prompted otherwise
 4. `shell.start` opens a PTY shell, output streams via xterm
 
+## Tests
+
+```bash
+npm test                    # needs Docker, takes about 5 minutes
+```
+
+They drive the app in a browser and log in to a real OpenSSH server, all inside a container. GitHub runs them on every pull request. See [tests/README.md](tests/README.md).
+
 ## Build & deploy
 
 ```bash
-npm run typecheck           # shared + worker + web
+npm run typecheck           # shared + worker + web + tests
 npm run build               # builds web (writes apps/web/dist)
 npm run deploy              # build + wrangler deploy to Cloudflare
 ```

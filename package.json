@@ -16,7 +16,8 @@
   "type": "module",
   "workspaces": [
     "apps/*",
-    "packages/*"
+    "packages/*",
+    "tests"
   ],
   "scripts": {
     "postinstall": "patch-package",
@@ -25,7 +26,8 @@
     "build": "npm -w @tapssh/web run build",
     "deploy": "npm run build && npm -w @tapssh/worker run deploy",
     "deploy:worker": "npm -w @tapssh/worker run deploy",
-    "typecheck": "npm -w @tapssh/shared run typecheck && npm -w @tapssh/worker run typecheck && npm -w @tapssh/web run typecheck"
+    "typecheck": "npm -w @tapssh/shared run typecheck && npm -w @tapssh/worker run typecheck && npm -w @tapssh/web run typecheck && npm -w @tapssh/tests run typecheck",
+    "test": "bash tests/run.sh"
   },
   "devDependencies": {
     "patch-package": "^8.0.1",

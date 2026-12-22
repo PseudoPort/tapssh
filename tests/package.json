@@ -1,0 +1,17 @@
+{
+  "name": "@tapssh/tests",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "playwright test",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.63.0",
+    "@tapssh/shared": "*",
+    "@types/node": "^22.10.5",
+    "ssh2": "1.17.0",
+    "typescript": "5.8.3"
+  }
+}
