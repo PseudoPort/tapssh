@@ -45,14 +45,13 @@ test('a file in an old encoding can be read but not changed', async ({ app, serv
   await app.login(server)
   await app.edit(folder, 'file.txt')
   expect(await app.editorText()).toBe('café crème\n')
-  await expect(app.page.getByText(/^Read-only:/)).toBeVisible()
+  await expect(app.page.getByText(/You can only read it\.$/)).toBeVisible()
 
   await app.append('X')
   await app.page.keyboard.press('Control+s')
   expect(await app.editorText()).toBe('café crème\n')
   await expect(app.saveButton).toHaveCount(0)
   await close(app)
-  expect(app.questions).toEqual([])
   expect(folder.bytes('file.txt').equals(contents)).toBe(true)
 })
 
@@ -61,7 +60,7 @@ test('a file with a zero byte far into it is called binary', async ({ app, serve
   await app.login(server)
   await app.browse(folder.path)
   await app.openEntry('file.txt')
-  await expect(app.page.getByText(/^Binary file/)).toBeVisible()
+  await expect(app.page.getByText(/^This is no text/)).toBeVisible()
 })
 
 test.describe('with unsaved changes', () => {
@@ -71,30 +70,42 @@ test.describe('with unsaved changes', () => {
     await app.edit(folder, 'file.txt')
   })
 
-  test('closing asks first', async ({ app }) => {
+  test('closing asks what to do with them', async ({ app, folder }) => {
     await app.append('mine')
-    app.answer = false
     await app.closeButton.click()
-    expect(app.questions).toEqual([
-      { type: 'confirm', message: expect.stringContaining('Discard') },
-    ])
+    await app.answer('Save your changes?', 'Keep editing')
     expect(await app.editorText()).toBe('original\nmine')
-    app.answer = true
-    await close(app)
+
+    await app.closeButton.click()
+    await app.answer('Save your changes?', 'Discard')
+    await expect(app.editor).toBeHidden()
+    await expect(app.unsaved).toBeHidden()
+    expect(folder.read('file.txt')).toBe('original\n')
+
+    await app.openEntry('file.txt')
+    await app.append('second try')
+    await app.closeButton.click()
+    await app.answer('Save your changes?', 'Save and close')
+    await expect(app.editor).toBeHidden()
+    expect(folder.read('file.txt')).toBe('original\nsecond try')
   })
 
   test('closing asks nothing after typing something and taking it back', async ({ app }) => {
     await app.append('X')
-    await expect(app.saveButton).toBeVisible()
+    await expect(app.saveButton).toBeEnabled()
     await app.page.keyboard.press('Backspace')
-    await expect(app.savedButton).toBeVisible()
+    await expect(app.saveButton).toBeDisabled()
     await close(app)
-    expect(app.questions).toEqual([])
   })
 
-  test('other screens can be looked at', async ({ app }) => {
+  test('everything else can be looked at', async ({ app }) => {
     await app.append('mine')
-    for (const name of ['Terminal', 'Settings', 'Connect', 'Files'] as const) await app.tab(name)
+    await app.tab('Terminal')
+    await app.openSettings('Trusted servers')
+    await app.closePage()
+    await app.closePage()
+    await app.continue('tester@testbox')
+    await app.tab('Files')
     expect(await app.editorText()).toBe('original\nmine')
     await expect(app.saveButton).toBeEnabled()
   })
@@ -102,18 +113,16 @@ test.describe('with unsaved changes', () => {
   test('a refresh warns, and keeps them', async ({ app, folder }) => {
     await app.append('mine')
     await app.page.reload()
-    expect(app.questions).toEqual([{ type: 'beforeunload', message: '' }])
+    expect(app.warnings).toBe(1)
 
     await app.prompt()
     await app.tab('Files')
-    await expect(app.page.getByText('Not saved yet:')).toBeVisible()
-    await app.button(folder.at('file.txt')).click()
-    await expect(app.editor).toBeVisible()
+    await app.openUnsaved('file.txt')
     expect(await app.editorText()).toBe('original\nmine')
     await app.save()
     expect(folder.read('file.txt')).toBe('original\nmine')
     await close(app)
-    await expect(app.page.getByText('Not saved yet:')).toBeHidden()
+    await expect(app.unsaved).toBeHidden()
   })
 
   test('closing the browser tab warns, also when they are from before a refresh', async ({
@@ -123,44 +132,40 @@ test.describe('with unsaved changes', () => {
     await app.page.reload()
     await app.prompt()
     await app.tab('Files')
-    await expect(app.page.getByText('Not saved yet:')).toBeVisible()
+    await expect(app.unsaved).toBeVisible()
     // Browsers only ask on a page that someone has used.
-    await app.page.mouse.click(200, 500)
-    app.questions.length = 0
+    await app.page.mouse.click(200, 700)
     await app.page.close({ runBeforeUnload: true })
-    await expect.poll(() => app.questions).toEqual([{ type: 'beforeunload', message: '' }])
+    await expect.poll(() => app.warnings).toBe(2)
   })
 
   test('Disconnect names the file', async ({ app }) => {
     await app.append('mine')
-    await app.tab('Terminal')
-    app.answer = false
-    await app.disconnectButton.click()
-    expect(app.questions).toEqual([
-      { type: 'confirm', message: expect.stringContaining('unsaved changes to file.txt') },
-    ])
-    await expect(app.disconnectButton).toBeVisible()
+    await app.pressDisconnect()
+    const question = app.question(/^End the session on/)
+    await expect(question).toContainText('file.txt')
+    await app.answer(/^End the session on/, 'Cancel')
+    expect(await app.editorText()).toBe('original\nmine')
 
-    app.answer = true
-    app.questions.length = 0
-    await app.disconnectButton.click()
-    await expect(app.page.getByRole('heading', { name: 'Quick connect' })).toBeVisible()
+    await app.disconnect()
+    await expect(app.servers).toHaveCount(1)
     await app.page.reload()
-    expect(app.questions, 'nothing is left to warn about').toHaveLength(1)
+    expect(app.warnings, 'nothing is left to warn about').toBe(1)
   })
 
-  test('the end of the session loses nothing', async ({ app, server, folder }) => {
+  test('the end of the session loses nothing', async ({ app, folder }) => {
     await app.append('mine')
     await endSession(await app.sessionId())
     await expect(app.page.getByText(/^Not saved, and the session has ended/)).toBeVisible()
     await expect(app.saveButton).toBeDisabled()
     expect(await app.editorText()).toBe('original\nmine')
+    await app.closeButton.click()
+    await app.answer('Keep your changes?', 'Keep them for later')
 
-    await app.tab('Connect')
-    await app.login(server)
+    await app.home()
+    await app.loginAgain('tester@testbox')
     await app.tab('Files')
-    await app.button(folder.at('file.txt')).click()
-    await expect(app.editor).toBeVisible()
+    await app.openUnsaved('file.txt')
     await app.save()
     expect(folder.read('file.txt')).toBe('original\nmine')
   })
@@ -176,25 +181,22 @@ test.describe('a file that changed on the server', () => {
 
   test('is only replaced after a yes', async ({ app, folder }) => {
     folder.sh('echo someone else was here > file.txt')
-    app.answer = false
     await app.saveButton.click()
+    await app.answer('file.txt changed on the server', 'Leave it')
     await expect(app.page.getByText(/^Not saved\./)).toBeVisible()
-    expect(app.questions).toEqual([
-      { type: 'confirm', message: expect.stringContaining('changed on the server') },
-    ])
     expect(folder.read('file.txt')).toBe('someone else was here\n')
 
-    app.answer = true
-    await app.save()
+    await app.saveButton.click()
+    await app.answer('file.txt changed on the server', 'Replace it with mine')
+    await expect(app.saved).toBeVisible()
     expect(folder.read('file.txt')).toBe('original\nmine')
   })
 
   test('is only created again after a yes', async ({ app, folder }) => {
     folder.sh('rm file.txt')
-    await app.save()
-    expect(app.questions).toEqual([
-      { type: 'confirm', message: expect.stringContaining('is gone') },
-    ])
+    await app.saveButton.click()
+    await app.answer('file.txt is gone from the server', 'Save it again')
+    await expect(app.saved).toBeVisible()
     expect(folder.read('file.txt')).toBe('original\nmine')
   })
 })
@@ -216,7 +218,6 @@ test.describe('while it saves', () => {
     network.latency = 0
     await app.save()
     expect(folder.read('file.txt')).toBe('original\none two')
-    expect(app.questions).toEqual([])
   })
 
   test('taking a change back makes the older text unsaved', async ({ app, folder, network }) => {
@@ -227,15 +228,14 @@ test.describe('while it saves', () => {
     network.latency = 0
     await app.save()
     expect(folder.read('file.txt')).toBe('original\n')
-    expect(app.questions).toEqual([])
   })
 
   test('saving again is harmless', async ({ app, folder }) => {
     await app.page.keyboard.press('Control+s')
     await app.page.keyboard.press('Control+s')
-    await expect(app.savedButton).toBeVisible()
+    await expect(app.saved).toBeVisible()
+    await app.asksNothing()
     expect(folder.read('file.txt')).toBe('original\none')
-    expect(app.questions).toEqual([])
   })
 
   test('closing asks nothing, and opening the file again waits for it', async ({ app, folder }) => {
@@ -244,21 +244,16 @@ test.describe('while it saves', () => {
     await expect(app.editor).toBeVisible()
     expect(await app.editorText()).toBe('original\none')
     expect(folder.read('file.txt')).toBe('original\none')
-    await expect(app.savedButton).toBeVisible()
-    expect(app.questions).toEqual([])
+    await expect(app.saveButton).toBeDisabled()
   })
 
   test('closing asks about what was typed since', async ({ app, folder }) => {
     await app.page.keyboard.type(' two')
-    app.answer = false
     await app.closeButton.click()
-    expect(app.questions).toEqual([
-      { type: 'confirm', message: expect.stringContaining('Discard') },
-    ])
-    app.answer = true
-    await close(app)
+    await app.answer('Save your changes?', 'Discard')
+    await expect(app.editor).toBeHidden()
     await expect.poll(() => folder.read('file.txt')).toBe('original\none')
-    await expect(app.page.getByText('Not saved yet:')).toBeHidden()
+    await expect(app.unsaved).toBeHidden()
   })
 
   for (const [what, typed] of [
@@ -272,14 +267,14 @@ test.describe('while it saves', () => {
     }) => {
       network.freeze()
       await app.page.keyboard.type(typed)
-      await close(app)
-      expect(app.questions).toHaveLength(typed ? 1 : 0)
+      await app.closeButton.click()
+      if (typed) await app.answer('Save your changes?', 'Discard')
+      await expect(app.editor).toBeHidden()
       network.goAway()
       network.latency = 0
-      await expect(app.page.getByText('Not saved yet:')).toBeVisible({ timeout: 15_000 })
+      await expect(app.unsaved).toBeVisible({ timeout: 15_000 })
       network.comeBack()
-      await app.button(folder.at('file.txt')).click()
-      await expect(app.editor).toBeVisible()
+      await app.openUnsaved('file.txt')
       await app.save()
       expect(folder.read('file.txt')).toBe('original\none')
     })
@@ -310,8 +305,8 @@ test.describe('on a bad connection', () => {
     await expect(app.page.getByText(/^Not saved\..*connection dropped/is)).toBeVisible()
 
     await app.button('Copy text').click()
-    await expect(app.button('Copied')).toBeVisible()
-    expect(await app.page.evaluate(() => navigator.clipboard.readText())).toBe('original\nmine')
+    await expect(app.page.getByText('Copied')).toBeVisible()
+    expect(await app.copied()).toBe('original\nmine')
 
     const download = app.page.waitForEvent('download')
     await app.button('Download').click()
@@ -337,7 +332,6 @@ test.describe('on a bad connection', () => {
     await app.append(' and more')
     await app.save()
     expect(folder.read('file.txt')).toBe('original\nmine and more')
-    expect(app.questions).toEqual([])
   })
 
   test('a save after waking up does not wait for a dead connection', async ({
@@ -349,7 +343,32 @@ test.describe('on a bad connection', () => {
     await app.lookAgain()
     await app.page.waitForTimeout(4000)
     await app.saveButton.click()
-    await expect(app.savedButton).toBeVisible({ timeout: 4000 })
+    await expect(app.saved).toBeVisible({ timeout: 4000 })
     expect(folder.read('file.txt')).toBe('original\nmine')
   })
+})
+
+test('the keys below the text do what they say', async ({ app, server, folder }) => {
+  folder.sh('echo one > file.php')
+  await app.login(server)
+  await app.edit(folder, 'file.php')
+  await app.append('two')
+  await app.key('{').tap()
+  await app.key('}').tap()
+  expect(await app.editorText()).toBe('one\ntwo{}')
+  await expect(app.editor, 'the keyboard stays open').toBeFocused()
+  await app.key('Undo').tap()
+  expect(await app.editorText()).not.toBe('one\ntwo{}')
+  await app.key('Redo').tap()
+  expect(await app.editorText()).toBe('one\ntwo{}')
+  await app.key('Tab').tap()
+  expect(await app.editorText()).toBe('one\n  two{}')
+
+  await app.key('Find').tap()
+  const search = app.page.locator('.cm-search input[name=search]')
+  await expect(search).toBeFocused()
+  await search.pressSequentially('one')
+  await expect(app.page.locator('.cm-searchMatch')).toHaveCount(1)
+  await app.key('Find').tap()
+  await expect(search).toBeHidden()
 })

@@ -17,6 +17,7 @@ export class Network {
   rate = 0
 
   private available = true
+  private breaksOff = false
   private readonly connections = new Set<Connection>()
   private readonly server = net.createServer({ allowHalfOpen: true }, (browser) =>
     this.connect(browser),
@@ -49,6 +50,11 @@ export class Network {
 
   comeBack(): void {
     this.available = true
+  }
+
+  /** The worker's next answer ends after its headers, as if the connection broke right there. */
+  breakOff(): void {
+    this.breaksOff = true
   }
 
   /** Makes the connections of this moment go silent, without closing them. */
@@ -89,6 +95,12 @@ export class Network {
       connection.held ? connection.held.push(action) : action()
 
     from.on('data', (data) => {
+      const head = data.subarray(0, data.indexOf('\r\n\r\n') + 4)
+      const last = this.breaksOff && /^HTTP.*^content-type: application\/json/ims.test(`${head}`)
+      if (last) {
+        this.breaksOff = false
+        data = head
+      }
       const arrival = Date.now() + this.latency
       const { rate } = this
       if (rate) from.pause()
@@ -98,7 +110,7 @@ export class Network {
           await sleep((data.length * 8 * 1000) / rate)
           from.resume()
         }
-        deliver(() => to.destroyed || to.write(data))
+        deliver(() => to.writable && (last ? to.end(data) : to.write(data)))
       })
     })
     from.on('end', () => queue.then(() => deliver(() => to.end())))

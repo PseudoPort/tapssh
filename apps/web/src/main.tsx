@@ -1,9 +1,10 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { App } from './app/App'
-import { readPersistedSession } from './lib/session-storage'
+import { tidyServers } from './lib/db'
 import { recoverFromStaleBuild } from './lib/stale-build'
-import { useSessionStore } from './store/session'
+import { resumeLogin } from './store/login'
+import { readTabSession, useSessionStore } from './store/session'
 import { useUIStore } from './store/ui'
 import './index.css'
 
@@ -14,13 +15,16 @@ window.addEventListener('unhandledrejection', (ev) => {
   if (recoverFromStaleBuild(ev.reason)) ev.preventDefault()
 })
 
-// After a refresh, go back to the session this tab was showing. The Terminal
-// screen finds out whether it is still there, and says so if it isn't.
-const session = readPersistedSession()
+tidyServers().catch((err) => console.error('could not tidy the list of servers', err))
+
+// After a refresh, go back to the session this tab was showing. The terminal
+// finds out whether it is still there, and says so if it isn't.
+const session = readTabSession()
 if (session) {
-  useSessionStore.getState().resumeSession(session)
-  useUIStore.getState().setScreen('terminal')
+  useSessionStore.getState().show(session)
+  useUIStore.getState().showWorkspace()
 }
+resumeLogin()
 
 const root = document.getElementById('root')
 if (!root) throw new Error('root element missing')

@@ -18,7 +18,7 @@ import type {
   SftpRequest,
 } from '@tapssh/shared'
 import { base64ToBytes, bytesToBase64 } from './base64'
-import { sessionSocketUrl } from './session-storage'
+import { sessionSocketUrl } from './session-api'
 
 /** Pieces on their way at the same time, so that a slow round trip matters less. */
 const PIECES_IN_FLIGHT = 8
@@ -41,6 +41,8 @@ export class SftpError extends Error {
     super(message)
   }
 }
+
+export const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err))
 
 export interface TransferOptions {
   onProgress?: (done: number, total: number) => void
@@ -75,9 +77,9 @@ export class SftpClient {
     this.connection?.wake()
   }
 
-  async list(path: string): Promise<SftpEntry[]> {
-    const { entries } = await this.retry((c) => c.request<'list'>({ type: 'sftp.list', path }))
-    return entries
+  /** A relative path starts in the home folder. Resolves to the absolute one. */
+  async list(path: string): Promise<{ path: string; entries: SftpEntry[] }> {
+    return this.retry((c) => c.request<'list'>({ type: 'sftp.list', path }))
   }
 
   async stat(path: string): Promise<FileStat> {

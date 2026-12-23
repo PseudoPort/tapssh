@@ -21,7 +21,7 @@ test.describe('the Paste button', () => {
     await app.pasteButton.click()
     await expect.poll(async () => (await app.lines()).join('\n')).toContain('three')
     expect(folder.names()).toEqual([])
-    expect(app.questions).toEqual([])
+    await app.asksNothing()
     await app.type('\n')
     await expect.poll(() => folder.read('ran')).toBe('one\ntwo\nthree\n')
   })
@@ -30,17 +30,15 @@ test.describe('the Paste button', () => {
     app,
     folder,
   }) => {
-    await app.type('clear; cat > file\n')
+    await start(app, 'cat > file', /^$/)
     await expect.poll(() => folder.names()).toEqual(['file'])
     await app.copy('a\nb\nc\n')
-    app.answer = false
     await app.pasteButton.click()
-    await expect
-      .poll(() => app.questions)
-      .toEqual([{ type: 'confirm', message: expect.stringContaining('Paste 3 lines?') }])
+    await app.answer('Paste 3 lines?', 'Cancel')
+    expect(await app.lines()).not.toContain('b')
 
-    app.answer = true
     await app.pasteButton.click()
+    await app.answer('Paste 3 lines?', 'Paste')
     await expect.poll(async () => (await app.lines()).slice(-3)).toEqual(['a', 'b', 'c'])
     await app.page.keyboard.press('Control+d')
     await app.prompt()
@@ -48,7 +46,7 @@ test.describe('the Paste button', () => {
   })
 
   test('asks nothing for one line', async ({ app, folder }) => {
-    await app.type('clear; cat > file\n')
+    await start(app, 'cat > file', /^$/)
     await expect.poll(() => folder.names()).toEqual(['file'])
     await app.copy('one line')
     await app.pasteButton.click()
@@ -57,7 +55,6 @@ test.describe('the Paste button', () => {
     await app.page.keyboard.press('Control+d')
     await app.prompt()
     expect(folder.read('file')).toBe('one line\n')
-    expect(app.questions).toEqual([])
   })
 
   const indented = 'server:\n    port: 80\n    name: web\nlogs: on\n'
@@ -100,10 +97,11 @@ test.describe('the Paste button', () => {
   }) => {
     // Input travels in messages of 4 KB. The emoji sits right on that edge.
     const text = ('x'.repeat(1023) + '\n').repeat(3) + 'x'.repeat(1023) + '😀é'
-    await app.type('clear; cat > file\n')
+    await start(app, 'cat > file', /^$/)
     await expect.poll(() => folder.names()).toEqual(['file'])
     await app.copy(text)
     await app.pasteButton.click()
+    await app.answer('Paste 4 lines?', 'Paste')
     await expect.poll(async () => (await app.lines()).at(-1)).toContain('😀é')
     // Once ends the line, and once more the file.
     await app.page.keyboard.press('Control+d')
@@ -122,12 +120,11 @@ test.describe('pasting with the keyboard', () => {
       // A shell without paste protection.
       await start(app, "PS1='$ ' sh", /^\$$/)
       await app.copy('touch one\ntouch two\n')
-      app.answer = false
       await app.page.keyboard.press(keys)
-      await expect.poll(() => app.questions).toHaveLength(1)
+      await app.answer('Paste 2 lines?', 'Cancel')
       expect(folder.names()).toEqual([])
-      app.answer = true
       await app.page.keyboard.press(keys)
+      await app.answer('Paste 2 lines?', 'Paste')
       await expect.poll(() => folder.names()).toEqual(['one', 'two'])
     })
 
@@ -155,7 +152,6 @@ test.describe('pasting with the keyboard', () => {
     await app.login(server)
     await app.run(`cd ${folder.path}`)
     await start(app, "PS1='$ ' sh", /^\$$/)
-    app.answer = false
     // Android keyboards say "something changed" (key code 229) and change the text field.
     await app.page.evaluate(() => {
       const input = document.querySelector<HTMLTextAreaElement>('.xterm-helper-textarea')!
@@ -164,7 +160,7 @@ test.describe('pasting with the keyboard', () => {
       input.dispatchEvent(key)
       input.value += 'touch one\ntouch two\n'
     })
-    await expect.poll(() => app.questions).toHaveLength(1)
+    await app.answer('Paste 2 lines?', 'Cancel')
     expect(folder.names()).toEqual([])
   })
 })
@@ -173,9 +169,10 @@ test.describe('the key bar', () => {
   test('scrolls when swiped, without pressing its keys', async ({ app, server }) => {
     await app.login(server)
     const touch = await app.page.context().newCDPSession(app.page)
-    const box = (await app.key('^C').boundingBox())!
+    const row = app.keyBar.last()
+    const box = (await row.boundingBox())!
     const y = box.y + box.height / 2
-    const scrolled = () => app.keyBar.evaluate((bar) => bar.scrollLeft)
+    const scrolled = () => row.evaluate((row) => row.scrollLeft)
     const swipe = async (from: number, to: number) => {
       await touch.send('Input.dispatchTouchEvent', {
         type: 'touchStart',
@@ -201,11 +198,12 @@ test.describe('the key bar', () => {
   test('sends a key once per tap, and keeps the keyboard open', async ({ app, server }) => {
     await app.login(server)
     await app.type(' ')
+    await expect.poll(() => app.typed()).toMatch(/ $/)
     for (const [label, code] of [
       ['Esc', '\x1b'],
       ['Tab', '\t'],
-      ['^C', '\x03'],
-      ['|', '|'],
+      ['Pipe', '|'],
+      ['Slash', '/'],
     ] as const) {
       const before = app.sent.length
       await app.key(label).tap()
@@ -225,29 +223,30 @@ test.describe('the key bar', () => {
     await app.login(server)
     await app.run(`cd ${folder.path}`)
 
-    await start(app, 'dialog --menu Pick 15 40 5 1 One 2 Two 3 Three 2> choice', /Three/)
-    for (const label of ['↓', '↓', '↑']) await app.key(label).click()
+    // It throws away what is typed before its buttons are there.
+    await start(app, 'dialog --menu Pick 15 40 5 1 One 2 Two 3 Three 2> choice', /< *OK *>/)
+    for (const label of ['Down', 'Down', 'Up']) await app.key(label).click()
     await app.type('\n')
     await expect.poll(() => folder.read('choice')).toBe('2')
     await app.type('clear\n')
 
     await app.prompt()
     await start(app, 'less numbers', /^1\n2\n/)
-    await app.key('↓').click()
-    await app.key('↓').click()
+    await app.key('Down').click()
+    await app.key('Down').click()
     await expect.poll(async () => (await app.lines())[0]).toBe('3')
     await app.type('q')
     await app.prompt()
 
     await start(app, 'vim -u NONE numbers', /^1\n2\n/)
-    for (let i = 0; i < 3; i++) await app.key('↓').click()
+    for (let i = 0; i < 3; i++) await app.key('Down').click()
     await app.type('dd:wq\n')
     await expect.poll(() => folder.read('numbers')).toMatch(/^1\n2\n3\n5\n/)
 
     await app.run('echo older')
     await app.run('echo newer')
-    await app.key('↑').click()
-    await app.key('↑').click()
+    await app.key('Up').click()
+    await app.key('Up').click()
     await app.type('\n')
     await expect.poll(() => app.lines()).toContain('older')
   })
@@ -275,7 +274,8 @@ test.describe('the key bar', () => {
     await expect.poll(async () => (await app.lines()).at(-1)).toMatch(/cd Documents\/$/)
     expect(app.typed(before)).toBe('cd Doc\t')
 
-    await app.key('^C').tap()
+    await app.key('Ctrl').tap()
+    await app.key('Ctrl C, stop').tap()
     await app.copy('pasted')
     before = app.sent.length
     await compose('echo')
@@ -284,11 +284,139 @@ test.describe('the key bar', () => {
   })
 })
 
+test.describe('Ctrl and Alt of the key bar', () => {
+  test.beforeEach(async ({ app, server }) => {
+    await app.login(server)
+    await app.type('')
+  })
+
+  test('work with one key, whether it comes from the bar or from a keyboard', async ({ app }) => {
+    const hint = app.page.getByText(/ held for the next key\./)
+    for (const [held, key, code] of [
+      ['Ctrl', 'c', '\x03'],
+      ['Ctrl', 'E', '\x05'],
+      ['Alt', 'b', '\x1bb'],
+    ] as const) {
+      const before = app.sent.length
+      await app.key(held).tap()
+      await expect(hint).toBeVisible()
+      await app.page.keyboard.type(`${key}x`)
+      await expect(hint).toBeHidden()
+      await expect.poll(() => app.typed(before), `${held} ${key}`).toBe(`${code}x`)
+      await expect(app.page.locator('.xterm-helper-textarea')).toBeFocused()
+    }
+
+    const before = app.sent.length
+    await app.key('Ctrl').tap()
+    await app.key('Ctrl L, clear').tap()
+    await expect(app.key('Paste'), 'the usual row is back').toBeVisible()
+    await app.key('Ctrl').tap()
+    await app.key('Left').tap()
+    await expect.poll(() => app.typed(before)).toBe('\f\x1b[1;5D')
+  })
+
+  test('stay when they are pressed twice', async ({ app }) => {
+    const before = app.sent.length
+    await app.key('Ctrl').tap()
+    await app.key('Ctrl').tap()
+    await expect(app.page.getByText('Ctrl is held until you tap it again.')).toBeVisible()
+    await app.page.keyboard.type('ae')
+    await app.key('Ctrl U').tap()
+    await app.key('Ctrl, kept').tap()
+    await app.page.keyboard.type('a')
+    await expect.poll(() => app.typed(before)).toBe('\x01\x05\x15a')
+  })
+
+  test('leave the line in sight that is written to', async ({ app }) => {
+    const hint = app.page.getByText(/ held for the next key\./)
+    await app.type('sleep 1; seq 99\n')
+    await app.key('Ctrl').tap()
+    await expect(hint).toBeVisible()
+    await expect.poll(app.lines.bind(app)).toContain('99')
+    const cursor = app.page.locator('.xterm-cursor')
+    await expect
+      .poll(async () => {
+        const [line, strip] = [await cursor.boundingBox(), await hint.locator('..').boundingBox()]
+        return strip!.y - line!.y - line!.height
+      })
+      .toBeGreaterThanOrEqual(0)
+  })
+
+  test('work with a keyboard that suggests words', async ({ app }) => {
+    const keyboard = await app.page.context().newCDPSession(app.page)
+    const compose = (text: string) =>
+      keyboard.send('Input.imeSetComposition', {
+        text,
+        selectionStart: text.length,
+        selectionEnd: text.length,
+      })
+    const hint = app.page.getByText(/ held for the next key\./)
+    const before = app.sent.length
+    await app.key('Ctrl').tap()
+    await expect(hint).toBeVisible()
+    await compose('u')
+    await expect.poll(() => app.typed(before)).toBe('\x15')
+    // Pressed in the middle of a word, it is for the letter that follows.
+    await compose('ec')
+    await app.key('Ctrl').tap()
+    await expect(hint).toBeVisible()
+    await compose('a')
+    await expect(hint).toBeHidden()
+    await app.page.keyboard.press('Enter')
+    await expect.poll(() => app.typed(before)).toBe('\x15ec\x01\r')
+  })
+})
+
+test('an arrow that is held down repeats', async ({ app, server }) => {
+  await app.login(server)
+  await app.type('echo 123456789')
+  const before = app.sent.length
+  const box = (await app.key('Left').boundingBox())!
+  await app.page.mouse.move(box.x + 20, box.y + 20)
+  await app.page.mouse.down()
+  await app.page.waitForTimeout(900)
+  await app.page.mouse.up()
+  await app.page.waitForTimeout(100) // The last one may still be on its way.
+  const presses = () => app.typed(before).split('\x1b[D').length - 1
+  const pressed = presses()
+  expect(pressed).toBeGreaterThan(3)
+  await app.page.waitForTimeout(300)
+  expect(presses(), 'and stops with the finger').toBe(pressed)
+})
+
+test.describe('the text of the terminal', () => {
+  test('can be selected on a page of its own', async ({ app, server }) => {
+    const { page } = app
+    await app.login(server)
+    await app.run('seq 1 200; printf "%0100d\\n" 7')
+    await app.key('Copy').tap()
+    await expect(page.getByRole('dialog', { name: 'Select and copy' })).toBeVisible()
+    const text = page.locator('dialog pre')
+    await expect(text, 'a long line is one line').toContainText(`${'0'.repeat(99)}7`)
+    await app.choose('Copy selection')
+    await expect(page.getByText('Hold your finger on a word to select it')).toBeVisible()
+
+    await text.evaluate((text) => {
+      const at = text.textContent!.indexOf('\n150\n') + 1
+      getSelection()!.setBaseAndExtent(text.firstChild!, at, text.firstChild!, at + 7)
+    })
+    await app.choose('Copy selection')
+    await expect(text).toBeHidden()
+    await expect.poll(() => app.copied()).toBe('150\n151')
+
+    await app.openSessionMenu()
+    await app.choose('Select and copy text')
+    await app.choose('Copy all')
+    await expect.poll(() => app.copied()).toMatch(/^1\n2\n3\n[^]*\n200\n0{99}7\n\d+\$$/)
+  })
+})
+
 test('every script can be typed and pasted', async ({ app, server }) => {
   await app.login(server)
   for (const text of ['é', '€', '’', 'ا', '中', '😀', 'ß', 'ñ', 'Привет', 'สวัสดี']) {
-    await app.type('clear; read -r x; printf %s "$x" | od -An -v -tx1 | tr -d " \\n"; echo\n')
-    await expect.poll(() => app.promptNumber()).toBeNull()
+    await app.type('clear; read -rp Now: x; printf %s "$x" | od -An -v -tx1 | tr -d " \\n"; echo\n')
+    // Before that, Enter doesn't reach `read` as the end of a line.
+    await expect.poll(() => app.lines()).toEqual(['Now:'])
     await app.page.keyboard.insertText(text)
     await app.type('\n')
     await expect.poll(() => app.lines(), text).toContain(Buffer.from(text).toString('hex'))
@@ -345,7 +473,7 @@ for (const [device, options] of [
       await page.setViewportSize({ width, height })
       await expect.poll(size).toEqual(normal)
 
-      // It also changes while another screen is open.
+      // It also changes while the files are open.
       await app.tab('Files')
       await page.setViewportSize({ width, height: height - 200 })
       await app.tab('Terminal')
@@ -353,25 +481,31 @@ for (const [device, options] of [
       await page.setViewportSize({ width, height })
       await expect.poll(size).toEqual(normal)
 
-      await app.tab('Settings')
+      await app.openSettings()
       await app.button('Larger terminal text').click()
       await app.button('Larger terminal text').click()
-      await app.tab('Terminal')
+      await app.closePage()
+      if (device === 'a phone') await app.continue('tester@testbox')
       await expect.poll(columns).toBeLessThan(normal.columns)
 
       const larger = await size()
+      const resumed = app.timesResumed()
       network.cut()
-      await app.reconnectButton.click()
-      await app.prompt()
+      await expect.poll(() => app.timesResumed()).toBeGreaterThan(resumed)
       await expect.poll(size).toEqual(larger)
     })
 
-    test('the last line is above the key bar', async ({ app, server }) => {
+    test('the last line is in sight', async ({ app, server }) => {
       await app.login(server)
       expect((await app.run('seq 1 200')).at(-1)).toBe('200')
       const lastLine = app.page.locator('.xterm-rows > div').filter({ hasText: /\d+\$/ }).last()
-      const [line, bar] = [(await lastLine.boundingBox())!, (await app.keyBar.boundingBox())!]
-      expect(line.y + line.height).toBeLessThanOrEqual(bar.y + 1)
+      const line = (await lastLine.boundingBox())!
+      const end =
+        device === 'a phone'
+          ? (await app.keyBar.first().boundingBox())!.y
+          : app.page.viewportSize()!.height
+      expect(line.y + line.height).toBeLessThanOrEqual(end + 1)
+      if (device === 'a desktop') await expect(app.keyBar).toHaveCount(0)
     })
   })
 }

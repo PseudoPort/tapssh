@@ -70,20 +70,3 @@ export function isDirLongname(longname: string | undefined): boolean {
 export function isSymlinkLongname(longname: string | undefined): boolean {
   return !!longname && longname.charAt(0) === 'l'
 }
-
-export function formatBytes(n: number | undefined): string {
-  if (n == null) return ''
-  if (n < 1024) return `${n} B`
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
-  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`
-  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`
-}
-
-export function formatMtime(secs: number | undefined): string {
-  if (!secs) return ''
-  // In the time zone of the person looking at it, like everything else on their phone.
-  const d = new Date(secs * 1000)
-  const pad = (n: number) => String(n).padStart(2, '0')
-  const date = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
-  return `${date} ${pad(d.getHours())}:${pad(d.getMinutes())}`
-}

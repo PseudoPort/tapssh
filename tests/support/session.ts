@@ -34,18 +34,22 @@ export type LoginTo = { port: number } & Partial<CreateSessionRequest>
 
 export async function createSession(login: LoginTo, worker = WORKER) {
   const { host, port, username, password, privateKey, passphrase } = login
-  const response = await fetch(`${worker}/api/sessions`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', ...anyAddress() },
-    body: JSON.stringify({
-      host: host ?? HOST,
-      port,
-      username: username ?? USERNAME,
-      password: password ?? (privateKey === undefined ? PASSWORD : undefined),
-      privateKey,
-      passphrase,
-    }),
-  })
+  const send = () =>
+    fetch(`${worker}/api/sessions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...anyAddress() },
+      body: JSON.stringify({
+        host: host ?? HOST,
+        port,
+        username: username ?? USERNAME,
+        password: password ?? (privateKey === undefined ? PASSWORD : undefined),
+        privateKey,
+        passphrase,
+      }),
+    })
+  let response = await send()
+  // Not from our worker: now and then `wrangler dev` loses a request, and asks to send it again.
+  if (response.status === 503) response = await send()
   const body = (await response.json()) as CreateSessionResponse | CreateSessionError
   return { httpStatus: response.status, ...body }
 }

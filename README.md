@@ -4,11 +4,24 @@ SSH and SFTP from your phone, in a browser. No native app, no plugin, no relay r
 
 Live: **[ssh.maswahyu.eu.org](https://ssh.maswahyu.eu.org)**
 
+![Four screens on a phone: the list of servers, the terminal, the files of a server, and the editor](docs/screens/phone.jpg)
+
 ## What it does
 
-Type a host, port, username, and a password or key. The site opens an SSH session, gives you a real terminal (xterm.js) and an SFTP file browser with an inline text editor. Pinch to zoom, browse directories, edit a config and save it safely: a temporary file is swapped in with `posix-rename@openssh.com`, keeping permissions and owner. Close the tab — the session keeps running on the worker for 2 hours, and the Connect screen of the same browser lets you resume or end it. Reattaching after a refresh or a network drop works too, and the worker replays the recent output when you do. On a borrowed device, use Disconnect at the top of the Terminal screen, because a session that is still running can be resumed from that browser. A deploy of the worker ends running sessions.
+Add a server once, with its address, username, and a password or key. It gets a building of its own in a small harbour, and one tap takes you back to it. The site opens an SSH session, gives you a real terminal (xterm.js) and an SFTP file browser with a text editor. Pinch to zoom, browse directories, edit a config and save it safely: a temporary file is swapped in with `posix-rename@openssh.com`, keeping permissions and owner. Close the tab — the session keeps running on the worker for 2 hours, and the light stays on in its building. The list of servers in the same browser lets you resume or end it. Reattaching after a refresh or a network drop works too, and the worker replays the recent output when you do. On a borrowed device, use Disconnect in the menu at the top of the terminal, because a session that is still running can be resumed from that browser. A deploy of the worker ends running sessions.
 
-The pieces that usually need a server — host fingerprints, recent connections — live in the browser via IndexedDB. Passwords and keys are not stored at all: the form keeps them in memory until the login succeeds, and the worker only uses them to log in. Nothing about your servers is stored centrally.
+The pieces that usually need a server — host fingerprints, your list of servers — live in the browser via IndexedDB. Passwords and keys are not stored at all: the page keeps them in memory until the login succeeds, and the worker only uses them to log in. Nothing about your servers is stored centrally.
+
+<details>
+<summary>More screens</summary>
+
+![Logging in: a new server, its password, the check of its identity, and a wrong password](docs/screens/login.jpg)
+![Working: Ctrl held for the next key, the menu of a session, a file name that is taken, and unsaved changes](docs/screens/work.jpg)
+![Settings, the keys of the second row, no signal, and a session that has ended](docs/screens/more.jpg)
+![On a computer, with the servers, files, editor and terminal side by side](docs/screens/desktop.jpg)
+![A phone on its side: the list of servers and the terminal](docs/screens/landscape.jpg)
+
+</details>
 
 ## Why I built it
 
@@ -22,7 +35,8 @@ It's also a stress test for how far you can push `ssh2` inside a Cloudflare Work
 - **Static assets:** the same Worker serves the SPA — single deploy, single domain
 - **Web:** Vite, React 19, Tailwind v4, xterm.js, CodeMirror 6
 - **SSH:** `ssh2` patched for the Workers runtime (TCP via `cloudflare:sockets`, AES-CTR + HMAC-SHA2 only)
-- **Storage:** all on the device — recent servers, login history and trusted host keys in IndexedDB (Dexie); ids of running sessions and text sizes in localStorage; unsaved edits in sessionStorage, so they survive a refresh but not closing the tab
+- **Look:** a hand-painted harbour. The paint comes from code, see [apps/web/art](apps/web/art/README.md)
+- **Storage:** all on the device — servers, login history and trusted host keys in IndexedDB (Dexie); ids of running sessions and what you chose in Settings in localStorage; unsaved edits in sessionStorage, so they survive a refresh but not closing the tab
 
 ## Repo layout
 
@@ -34,6 +48,7 @@ packages/
   shared/      WebSocket protocol + IndexedDB models
 patches/       patch-package patches for ssh2 / cpu-features
 tests/         Tests of the worker and the app against a real SSH server
+docs/screens/  Pictures for this page
 spikes/        Historical feasibility spikes (001-008), kept for reference
 ```
 
@@ -45,11 +60,11 @@ npm run dev:worker          # http://localhost:8787
 npm run dev:web             # http://localhost:5173 — proxies /api and /ws
 ```
 
-Open `localhost:5173`, fill the connect form. The flow:
+Open `localhost:5173` and add a server. The flow:
 
 1. `POST /api/sessions` spawns a Durable Object that opens the SSH connection
 2. `WS /ws/session/:id` attaches the browser to that session
-3. The host fingerprint is broadcast — auto-trusted if it matches a stored known host, prompted otherwise
+3. The host fingerprint is broadcast — auto-trusted if it matches a stored known host, prompted otherwise, with a warning if it has changed
 4. `shell.start` opens a PTY shell, output streams via xterm
 
 ## Tests
@@ -72,12 +87,13 @@ npm run deploy              # build + wrangler deploy to Cloudflare
 
 ## What's in the box (1.0)
 
-- Connect form with recent-server list (IndexedDB)
-- Terminal: xterm.js, helper bar for keys phones don't have, pinch-zoom, reconnect-on-refresh, resume or end running sessions, host fingerprint dialog
-- Files: SFTP browser, inline CodeMirror editor, safe save that keeps permissions and owner (see limitations), uploads that ask before replacing a file
-- Settings: text size, erase local data, manage trusted hosts
-- Mobile keyboard layout: bottom nav hides while the keyboard is up so the helper bar sits directly above it
-- Reconnect with a tap when the WebSocket drops, or by itself when you come back to the page — the SSH session itself stays alive on the worker for 2 hours
+- Servers: running sessions first, every other server one tap away. Wrong passwords, unknown servers and changed host keys are explained where they happen
+- Terminal: xterm.js, two rows of keys phones don't have (you pick those of the second row), Ctrl and Alt with any letter, select and copy, pinch-zoom, resume or end running sessions
+- Files: SFTP browser that starts in the home folder, several uploads at once that ask before replacing a file, CodeMirror editor, safe save that keeps permissions and owner (see limitations)
+- Settings: dark, light or paper for the terminal and the editor, text sizes, keys, trusted servers, erase everything on this device
+- Phones: works upright and on its side, the keys sit directly above the on-screen keyboard, and the back gesture closes what is on top
+- Computers: servers, files, editor and terminal side by side, and files can be dropped on a folder
+- Reconnects by itself when the WebSocket drops, when you come back to the page and after a refresh — the SSH session itself stays alive on the worker for 2 hours
 - SSRF guard on `POST /api/sessions` for `localhost`, link-local, RFC 1918, `*.internal`, `*.local`, including other spellings (decimal, hex and octal IPv4, a trailing dot, IPv6 loopback, private and mapped forms)
 - Rate limit: 30 session creates per IP per minute
 

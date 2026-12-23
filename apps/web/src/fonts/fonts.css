@@ -1,0 +1,50 @@
+/*
+ * Only the parts of each font that the app needs. All of them are under the
+ * SIL Open Font License 1.1.
+ *
+ * Titles and names: Lilita One. Other text: Nunito. Terminal and code:
+ * JetBrains Mono, whose package leaves out arrows and the lines that programs
+ * such as htop and tmux draw boxes with. README.md says how the files with
+ * those were made.
+ */
+
+@font-face {
+  font-family: 'Lilita One';
+  font-display: swap;
+  src: url('@fontsource/lilita-one/files/lilita-one-latin-400-normal.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Nunito';
+  font-weight: 200 1000;
+  font-display: swap;
+  src: url('@fontsource-variable/nunito/files/nunito-latin-wght-normal.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-weight: 400;
+  font-display: swap;
+  src: url('@fontsource/jetbrains-mono/files/jetbrains-mono-latin-400-normal.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-weight: 700;
+  font-display: swap;
+  src: url('@fontsource/jetbrains-mono/files/jetbrains-mono-latin-700-normal.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'JetBrains Mono Symbols';
+  font-weight: 400;
+  font-display: swap;
+  src: url('./jetbrains-mono-symbols-400.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'JetBrains Mono Symbols';
+  font-weight: 700;
+  font-display: swap;
+  src: url('./jetbrains-mono-symbols-700.woff2') format('woff2');
+}

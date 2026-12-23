@@ -1,4 +1,5 @@
 import type { App } from '../support/app'
+import type { Network } from '../support/network'
 import { attach, endSession, sessionState } from '../support/session'
 import { expect, test } from '../support/test'
 
@@ -13,19 +14,70 @@ test.beforeEach(async ({ app, server }) => {
 const count = async (app: App, line: string) =>
   (await app.lines()).filter((shown) => shown === line).length
 
+/** Waits until the terminal has caught up once more after `action`. */
+async function untilResumed(app: App, action: () => void | Promise<void>) {
+  const before = app.timesResumed()
+  await action()
+  await expect.poll(() => app.timesResumed()).toBeGreaterThan(before)
+  await expect(app.offline).toBeHidden()
+}
+
+/** The network is away until the app waits for 8 seconds, as it does after its second attempt. */
+async function longBreak(app: App, network: Network) {
+  let attempts = 0
+  app.page.on('websocket', () => attempts++)
+  network.goAway()
+  await expect.poll(() => attempts, { timeout: 30_000 }).toBe(2)
+  await expect(app.tryNowButton).toBeEnabled()
+  network.comeBack()
+}
+
 test.describe('after the connection drops', () => {
-  test('one tap brings the session back, with everything on the screen once', async ({
+  test('the session comes back by itself, with everything on the screen once', async ({
     app,
     network,
   }) => {
     await app.run('echo only once')
-    for (let i = 0; i < 3; i++) {
-      network.cut()
-      await app.reconnectButton.click()
-      await expect(app.reconnectButton).toBeHidden()
-    }
+    for (let i = 0; i < 3; i++) await untilResumed(app, () => network.cut())
     expect(await count(app, 'only once')).toBe(1)
     expect(await app.run('echo still here')).toEqual(['still here'])
+  })
+
+  test('it keeps trying until there is a network', async ({ app, network }) => {
+    network.goAway()
+    await expect(app.offline).toBeVisible({ timeout: 15_000 })
+    await expect(app.offline).toContainText('It keeps running for 2 hours')
+    await app.page.waitForTimeout(3000)
+    await expect(app.offline, 'also while it tries again').toBeVisible()
+    await untilResumed(app, () => network.comeBack())
+    expect(await app.run('echo back')).toEqual(['back'])
+  })
+
+  test('Try now does not wait for the next attempt', async ({ app, network }) => {
+    await longBreak(app, network)
+    const since = Date.now()
+    await untilResumed(app, () => app.tryNowButton.click())
+    expect(Date.now() - since).toBeLessThan(3000)
+  })
+
+  test('it leaves a page alone that nobody looks at', async ({ app, network }) => {
+    const { page } = app
+    const show = (state: 'visible' | 'hidden') =>
+      page.evaluate((value) => {
+        Object.defineProperty(document, 'visibilityState', { value, configurable: true })
+      }, state)
+    network.goAway()
+    await expect(app.offline).toBeVisible({ timeout: 15_000 })
+    await show('hidden')
+    let attempts = 0
+    page.on('websocket', () => attempts++)
+    await page.waitForTimeout(2500) // An attempt may have been on its way.
+    network.comeBack()
+    attempts = 0
+    await page.waitForTimeout(5000)
+    expect(attempts).toBe(0)
+    await show('visible')
+    await untilResumed(app, () => app.lookAgain())
   })
 
   test('output from the meantime arrives, without gaps or repeats', async ({ app, network }) => {
@@ -34,8 +86,7 @@ test.describe('after the connection drops', () => {
     network.goAway()
     await app.page.waitForTimeout(4000)
     network.comeBack()
-    await app.reconnectButton.click()
-    await expect.poll(() => app.lines()).toContain('line-30')
+    await expect.poll(() => app.lines(), { timeout: 15_000 }).toContain('line-30')
     const lines = (await app.lines()).filter((line) => line.startsWith('line-'))
     expect(lines).toEqual(Array.from({ length: 30 }, (_, i) => `line-${i + 1}`))
   })
@@ -51,9 +102,7 @@ test.describe('after the connection drops', () => {
         .toContain('line-1')
     }
     await app.run('for i in $(seq 1 900); do echo line-$i; done')
-    network.cut()
-    await app.reconnectButton.click()
-    await expect(app.reconnectButton).toBeHidden()
+    await untilResumed(app, () => network.cut())
     await scrollsToTheTop()
     await app.type('x')
     await expect
@@ -70,38 +119,33 @@ test.describe('after the connection drops', () => {
 
   test('the key bar is out of use', async ({ app, network }) => {
     network.goAway()
-    await expect(app.reconnectButton).toBeVisible({ timeout: 15_000 })
-    await expect(app.keyBar).toHaveAttribute('aria-disabled', 'true')
-    const before = app.sent.length
-    await app.key('^C').dispatchEvent('click')
-    await app.page.waitForTimeout(200)
-    expect(app.sent.length).toBe(before)
-
+    await expect(app.offline).toBeVisible({ timeout: 15_000 })
+    for (const key of ['Esc', 'Ctrl', 'Up', 'Paste', 'Pipe']) {
+      await expect(app.key(key)).toBeDisabled()
+    }
+    await app.key('Ctrl').dispatchEvent('click')
+    await expect(app.key('Ctrl')).toHaveAttribute('aria-pressed', 'false')
     network.comeBack()
-    await app.reconnectButton.click()
-    await expect(app.keyBar).toHaveAttribute('aria-disabled', 'false')
+    await expect(app.key('Esc')).toBeEnabled()
+    await expect(app.key('Pipe')).toBeEnabled()
   })
 
   test('a program that asked the terminal something gets its answer', async ({ app, network }) => {
     await app.type(`clear; sleep 2; ${ASK}\n`)
-    await expect.poll(() => app.promptNumber()).toBeNull()
+    await expect.poll(() => app.lines(), 'it runs').toEqual([])
     network.goAway()
     await app.page.waitForTimeout(3000)
     network.comeBack()
-    await app.reconnectButton.click()
     await expect.poll(async () => (await app.lines())[0], { timeout: 15_000 }).toMatch(ANSWERED)
   })
 })
 
 test.describe('coming back to the page', () => {
-  test('reconnects by itself, once there is a network', async ({ app, network }) => {
-    network.goAway()
-    await expect(app.reconnectButton).toBeVisible({ timeout: 15_000 })
-    network.comeBack()
-    await app.page.waitForTimeout(3000)
-    await expect(app.reconnectButton, 'but not while someone is looking at it').toBeVisible()
-    await app.lookAgain()
-    await expect(app.reconnectButton).toBeHidden()
+  test('does not wait for the next attempt either', async ({ app, network }) => {
+    await longBreak(app, network)
+    const since = Date.now()
+    await untilResumed(app, () => app.lookAgain())
+    expect(Date.now() - since).toBeLessThan(3000)
     expect(await app.run('echo back')).toEqual(['back'])
   })
 
@@ -111,7 +155,7 @@ test.describe('coming back to the page', () => {
     expect(app.sent.at(-1)).toEqual({ type: 'ping' })
     network.cut()
     await expect.poll(() => app.timesResumed()).toBeGreaterThan(before)
-    await expect(app.reconnectButton).toBeHidden()
+    await expect(app.offline).toBeHidden()
   })
 
   test('replaces a connection that went silent, and what got stuck in it never runs', async ({
@@ -193,9 +237,8 @@ test.describe('a refresh', () => {
       blocked ? void socket.close() : void socket.connectToServer(),
     )
     await page.reload()
-    await expect(app.reconnectButton).toBeVisible({ timeout: 15_000 })
+    await expect(app.offline).toBeVisible({ timeout: 15_000 })
     blocked = false
-    await app.reconnectButton.click()
     await expect.poll(() => app.lines()).toContain('before')
     await app.prompt()
   })
@@ -204,7 +247,7 @@ test.describe('a refresh', () => {
 test.describe('a session that has ended', () => {
   test('says so at once', async ({ app }) => {
     await endSession(await app.sessionId())
-    expect(await app.sessionEnded()).toMatch(/it was disconnected/)
+    expect(await app.sessionEnded()).toMatch(/^It was disconnected at \d\d:\d\d\./)
   })
 
   test('says so after a refresh, and is not offered any more', async ({ app, network }) => {
@@ -213,7 +256,7 @@ test.describe('a session that has ended', () => {
     network.comeBack()
     await app.page.reload()
     await app.sessionEnded()
-    await app.tab('Connect')
+    await app.home()
     await expect(app.running).toHaveCount(0)
   })
 
@@ -232,7 +275,7 @@ test.describe('two browser tabs', () => {
   test('can share a session', async ({ app }) => {
     await app.run('echo from the first')
     const second = await app.openTab()
-    await second.running.getByRole('button', { name: 'Resume' }).click()
+    await second.continue('tester@testbox')
     await expect.poll(() => second.lines()).toContain('from the first')
 
     await second.run('echo from the second')
@@ -243,7 +286,7 @@ test.describe('two browser tabs', () => {
 
   test('give one answer when a program asks the terminal something', async ({ app }) => {
     const second = await app.openTab()
-    await second.running.getByRole('button', { name: 'Resume' }).click()
+    await second.continue('tester@testbox')
     await second.prompt()
     expect(await app.run(ASK)).toEqual([expect.stringMatching(ANSWERED)])
     await app.page.waitForTimeout(500)
@@ -252,35 +295,44 @@ test.describe('two browser tabs', () => {
   })
 })
 
+test.describe('an answer that breaks off', () => {
+  test('does not end the session on the screen', async ({ app, network }) => {
+    network.breakOff()
+    await untilResumed(app, () => network.cut())
+    expect(await app.run('echo still here')).toEqual(['still here'])
+  })
+
+  test('does not take a session off the list', async ({ app, network }) => {
+    network.breakOff()
+    const brokenOff = app.page.waitForEvent('requestfailed')
+    await app.home()
+    expect((await brokenOff).url()).toContain('/state')
+    await app.page.waitForTimeout(500)
+    await app.continue('tester@testbox')
+    expect(await app.run('echo still here')).toEqual(['still here'])
+  })
+})
+
 test.describe('without a network', () => {
   test('Disconnect says that the session is still running', async ({ app, network }) => {
     const id = await app.sessionId()
     network.goAway()
-    await app.disconnectButton.click()
-    await expect
-      .poll(() => app.questions.at(-1), { timeout: 15_000 })
-      .toEqual({
-        type: 'alert',
-        message: expect.stringContaining('still running'),
-      })
+    await app.disconnect()
+    await app.answer('The session is still running', 'OK')
     expect(await sessionState(id)).toMatchObject({ status: 'ready' })
-    network.comeBack()
-    await app.reconnectButton.click()
+    await untilResumed(app, () => network.comeBack())
     expect(await app.run('echo still here')).toEqual(['still here'])
   })
 
-  test('End on the Connect screen does too, and keeps the session in the list', async ({
-    app,
-    network,
-  }) => {
+  test('so does ending it from the list, where it stays', async ({ app, network }) => {
     const id = await app.sessionId()
-    await app.tab('Connect')
+    await app.home()
     await expect(app.running).toHaveCount(1)
     network.goAway()
-    await app.running.getByRole('button', { name: 'End' }).click()
-    await expect
-      .poll(() => app.questions.at(-1)?.message, { timeout: 15_000 })
-      .toContain('still running')
+    await app.running.getByRole('button', { name: /^More for / }).click()
+    await app.choose(/^End this session/)
+    await app.answer(/^End the session on/, 'End session')
+    await app.answer('The session is still running', 'OK')
     await expect(app.running).toHaveCount(1)
     expect(await sessionState(id)).toMatchObject({ status: 'ready' })
   })
@@ -289,11 +341,12 @@ test.describe('without a network', () => {
 test('Disconnect shows that it is busy, and ends the session', async ({ app, network }) => {
   const id = await app.sessionId()
   network.latency = 1000
-  await app.disconnectButton.click()
-  await expect(app.button('Disconnecting…')).toBeDisabled()
-  await expect(app.page.getByRole('heading', { name: 'Quick connect' })).toBeVisible({
-    timeout: 15_000,
-  })
+  await app.disconnect()
+  const busy = app.page.getByText('Ending the session on tester@testbox…')
+  await expect(busy).toBeVisible()
+  await expect(app.servers).toHaveCount(1, { timeout: 15_000 })
+  await expect(busy).toBeHidden()
+  await expect(app.running).toHaveCount(0)
   expect(await sessionState(id)).toMatchObject({ httpStatus: 410 })
   await expect(attach(id)).rejects.toThrow()
 })
