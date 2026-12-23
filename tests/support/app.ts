@@ -343,10 +343,16 @@ export class App {
     return prompt && Number(prompt[1])
   }
 
-  async prompt(timeout?: number): Promise<void> {
+  /** Waits for the prompt, and returns its number. */
+  async prompt(timeout?: number): Promise<number> {
+    let number: number | null = null
     await expect
-      .poll(() => this.promptNumber(), { message: 'waiting for a prompt', timeout })
+      .poll(async () => (number = await this.promptNumber()), {
+        message: 'waiting for a prompt',
+        timeout,
+      })
       .not.toBeNull()
+    return number!
   }
 
   /** Types into the terminal. A line break stands for Enter. */
@@ -357,8 +363,7 @@ export class App {
 
   /** Runs a command on an empty screen, and returns the lines that it printed. */
   async run(command: string, timeout?: number): Promise<string[]> {
-    await this.prompt()
-    const number = (await this.promptNumber())!
+    const number = await this.prompt()
     await this.type(`clear; ${command}\n`)
     const done = { message: `waiting for "${command}"`, timeout, intervals: [50, 100, 250] }
     await expect.poll(() => this.promptNumber(), done).toBe(number + 1)

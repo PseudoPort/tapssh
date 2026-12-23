@@ -22,11 +22,13 @@ async function untilResumed(app: App, action: () => void | Promise<void>) {
   await expect(app.offline).toBeHidden()
 }
 
-/** The network is away until the pauses between the attempts have become long. */
+/** The network is away until the app waits for 8 seconds, as it does after its second attempt. */
 async function longBreak(app: App, network: Network) {
+  let attempts = 0
+  app.page.on('websocket', () => attempts++)
   network.goAway()
-  await expect(app.offline).toBeVisible({ timeout: 15_000 })
-  await app.page.waitForTimeout(8000) // The next pause of 2, 4 and then 8 seconds has begun.
+  await expect.poll(() => attempts, { timeout: 30_000 }).toBe(2)
+  await expect(app.tryNowButton).toBeEnabled()
   network.comeBack()
 }
 
