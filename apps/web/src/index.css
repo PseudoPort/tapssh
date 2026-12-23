@@ -257,6 +257,11 @@ body {
     }
   }
 
+  /* WebKit on Linux leaves a black patch where a button with a filter was hidden. */
+  .invisible :is(.button, .key, .round) {
+    filter: none !important;
+  }
+
   /* A dashed line, drawn by hand. */
   .stitched + .stitched,
   .stitch {

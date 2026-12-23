@@ -212,13 +212,16 @@ function Identity({
             <p className="well min-w-0 flex-1 px-4 pt-3 pb-3.5 font-mono text-[15px] leading-normal font-normal">
               {code}
             </p>
-            <Button
-              className="w-[54px] shrink-0 px-0"
+            {/* A normal button is all corners at this width. */}
+            <button
+              type="button"
+              className="key h-auto w-[54px] shrink-0"
               aria-label="Copy the code"
               title="Copy the code"
-              icon="copy"
               onClick={() => void copyText(fingerprint.openssh)}
-            />
+            >
+              <Icon name="copy" size={20} weight={3.2} />
+            </button>
           </div>
         </>
       )}
