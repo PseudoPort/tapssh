@@ -1,64 +1,48 @@
 import { create } from 'zustand'
-import type { SessionStatus } from '@tapssh/shared'
-import {
-  clearPersistedSession,
-  forgetSession,
-  writePersistedSession,
-  type PersistedSession,
-} from '../lib/session-storage'
+import { discard, load, save } from '../lib/storage'
+import { forgetSession, rememberSession, type StoredSession } from './running'
+
+/** The session that this tab shows, so that a refresh gets back to it. */
+const TAB_KEY = 'tapssh.session.v1'
 
 interface SessionState {
-  sessionId: string | null
-  status: SessionStatus | 'idle' | 'reattaching'
-  serverLabel: string | null
-  /** `user@host:port`. Unsaved edits are kept per server. */
-  target: string | null
-  /** True once the login succeeded, and still true after the session ended. */
-  loggedIn: boolean
-  /** Why the session ended, in the worker's words. */
-  closedReason: string | null
-  startSession: (id: string, label: string, target: string) => void
-  /** Go back to a session that is already running. */
-  resumeSession: (session: PersistedSession) => void
-  setStatus: (status: SessionStatus, reason?: string | null) => void
+  session: StoredSession | null
+  /** Set once it is over. What the terminal shows stays until someone leaves. */
+  ended: {
+    /** In the worker's words. */
+    reason: string | null
+    /** null if we weren't there, and heard of it later. */
+    at: Date | null
+  } | null
+  /** Shows a session that was just started, or one that has been running for a while. */
+  show: (session: StoredSession) => void
+  end: (reason: string | null, at: Date | null) => void
   clear: () => void
 }
 
-const NO_SESSION = {
-  sessionId: null,
-  status: 'idle',
-  serverLabel: null,
-  target: null,
-  loggedIn: false,
-  closedReason: null,
-} as const
-
 export const useSessionStore = create<SessionState>((set, get) => ({
-  ...NO_SESSION,
-  startSession: (sessionId, serverLabel, target) => {
-    writePersistedSession({
-      sessionId,
-      serverLabel,
-      target,
-      startedAt: new Date().toISOString(),
-    })
-    set({ ...NO_SESSION, sessionId, serverLabel, target, status: 'connecting' })
+  session: null,
+  ended: null,
+  show: (session) => {
+    save('session', TAB_KEY, session)
+    rememberSession(session)
+    set({ session, ended: null })
   },
-  resumeSession: (session) => {
-    writePersistedSession(session)
-    const { sessionId, serverLabel, target } = session
-    set({ ...NO_SESSION, sessionId, serverLabel, target, status: 'reattaching' })
-  },
-  setStatus: (status, reason = null) => {
-    const { sessionId, loggedIn } = get()
-    if (status === 'closed') {
-      clearPersistedSession()
-      if (sessionId) forgetSession(sessionId)
-    }
-    set({ status, loggedIn: loggedIn || status === 'ready', closedReason: reason })
+  end: (reason, at) => {
+    const { session } = get()
+    if (!session) return
+    discard('session', TAB_KEY)
+    forgetSession(session.sessionId)
+    set({ ended: { reason, at } })
   },
   clear: () => {
-    clearPersistedSession()
-    set(NO_SESSION)
+    discard('session', TAB_KEY)
+    set({ session: null, ended: null })
   },
 }))
+
+/** The session that this tab showed before a refresh. */
+export function readTabSession(): StoredSession | null {
+  const session = load<StoredSession>('session', TAB_KEY)
+  return session?.sessionId && session.serverLabel ? session : null
+}

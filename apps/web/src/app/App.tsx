@@ -1,59 +1,104 @@
-import { useState, type ReactNode } from 'react'
-import { ConnectScreen } from '../screens/ConnectScreen'
-import { TerminalScreen } from '../screens/TerminalScreen'
-import { FilesScreen } from '../screens/FilesScreen'
-import { SettingsScreen } from '../screens/SettingsScreen'
-import { BottomNav } from '../components/BottomNav'
-import { useUIStore, useViewportSync } from '../store/ui'
+import { useEffect } from 'react'
+import { Button } from '../components/Button'
+import { LoginSheet } from '../components/LoginSheet'
+import { Notes, Questions } from '../components/Questions'
+import { SelectPage } from '../components/SelectPage'
+import { useServerLists } from '../components/ServerLists'
+import { Sidebar } from '../components/Sidebar'
+import { Workspace } from '../components/Workspace'
+import { useBack } from '../lib/back'
+import { useLayout } from '../lib/layout'
+import { Home, Welcome } from '../screens/Home'
+import { ChangeServerPage, NewServerPage } from '../screens/ServerForm'
+import { KeyBarPage, SettingsPage, TrustedServersPage } from '../screens/Settings'
 import { useSessionStore } from '../store/session'
+import { useTerminalStore } from '../store/terminal'
+import { useUIStore, useViewportSync, type Page } from '../store/ui'
+
+/** Files that miss the folder would open in place of the app. */
+function ignoreFile(ev: DragEvent): void {
+  if (ev.defaultPrevented || !ev.dataTransfer?.types.includes('Files')) return
+  ev.preventDefault()
+  ev.dataTransfer.dropEffect = 'none'
+}
 
 export function App() {
-  const screen = useUIStore((s) => s.screen)
-  const keyboardOpen = useUIStore((s) => s.keyboardOpen)
-  const sessionId = useSessionStore((s) => s.sessionId)
-  const target = useSessionStore((s) => s.target)
-
   useViewportSync()
+  useEffect(() => {
+    const listening = new AbortController()
+    window.addEventListener('dragover', ignoreFile, { signal: listening.signal })
+    window.addEventListener('drop', ignoreFile, { signal: listening.signal })
+    return () => listening.abort()
+  }, [])
+  const session = useSessionStore((s) => s.session)
+  const { view, showHome, pages } = useUIStore()
+  const selecting = useTerminalStore((s) => s.selecting)
+  const desktop = useLayout() === 'desktop'
+  const working = session !== null && view === 'workspace'
+  useBack(showHome, working && !desktop)
 
   return (
-    <div className="flex h-full flex-col bg-slate-950">
-      <main className="relative min-h-0 flex-1 overflow-hidden">
-        {screen === 'connect' && <ConnectScreen />}
-        {screen === 'settings' && <SettingsScreen />}
-        {sessionId && (
-          <KeptScreen key={`terminal ${sessionId}`} visible={screen === 'terminal'}>
-            <TerminalScreen sessionId={sessionId} />
-          </KeptScreen>
-        )}
-        {sessionId && target && (
-          <KeptScreen key={`files ${sessionId}`} visible={screen === 'files'}>
-            <FilesScreen sessionId={sessionId} target={target} />
-          </KeptScreen>
+    <div className="flex h-full">
+      {desktop && <Sidebar />}
+      <main className="relative min-w-0 flex-1">
+        {desktop ? !session && <NothingOpen /> : !working && <Home />}
+        {session && (
+          <Workspace key={session.sessionId} session={session} visible={working || desktop} />
         )}
       </main>
-      {/*
-       * Bottom nav hides while the on-screen keyboard is up so the helper
-       * bar (rendered inside TerminalScreen) can sit directly above the
-       * keyboard, matching native mobile terminal apps. Tab switching is
-       * still possible by closing the keyboard.
-       */}
-      {!keyboardOpen && <BottomNav />}
+      {pages.map((page, i) => (
+        <PageContents key={`${i} ${page.name}`} page={page} />
+      ))}
+      {selecting && <SelectPage />}
+      <LoginSheet />
+      <Questions />
+      <Notes />
     </div>
   )
 }
 
-/**
- * Appears on its first visit, and from then on stays alive with its size while
- * other screens show, so that switching tabs loses neither the scrollback nor
- * an open file.
- */
-function KeptScreen({ visible, children }: { visible: boolean; children: ReactNode }) {
-  const [visited, setVisited] = useState(visible)
-  if (visible && !visited) setVisited(true)
-  if (!visited) return null
+/** On a large screen, before a server was chosen. */
+function NothingOpen() {
+  const lists = useServerLists()
+  const openPage = useUIStore((s) => s.openPage)
+  if (!lists) return null
+  const empty = lists.running.length + lists.others.length === 0
   return (
-    <div className={`absolute inset-0 ${visible ? '' : 'invisible'}`} inert={!visible}>
-      {children}
+    <div className="harbour flex h-full items-end justify-center pb-[12vh]">
+      <div className="w-[440px]">
+        {empty ? (
+          <>
+            <Welcome />
+            <Button
+              tone="yellow"
+              icon="plus"
+              className="mt-3 min-h-[60px] w-full text-[21px]"
+              onClick={() => openPage({ name: 'new-server' })}
+            >
+              Add your first server
+            </Button>
+          </>
+        ) : (
+          <p className="board px-6 pt-5 pb-7 text-center text-lg">
+            Choose a server on the left to open its terminal and files.
+          </p>
+        )}
+      </div>
     </div>
   )
+}
+
+function PageContents({ page }: { page: Page }) {
+  switch (page.name) {
+    case 'new-server':
+      return <NewServerPage />
+    case 'change-server':
+      return <ChangeServerPage server={page.server} />
+    case 'settings':
+      return <SettingsPage />
+    case 'key-bar':
+      return <KeyBarPage />
+    case 'trusted-servers':
+      return <TrustedServersPage />
+  }
 }

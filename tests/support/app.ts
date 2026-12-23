@@ -1,5 +1,6 @@
 // Uses the web app like someone with a phone would.
 
+import { basename } from 'node:path'
 import { type Locator, type Page, type WebSocket, expect } from '@playwright/test'
 import type { ClientMessage, KnownHost, ServerMessage, ServerProfile } from '@tapssh/shared'
 import { HOST, PASSWORD, USERNAME } from './machine'
@@ -11,55 +12,68 @@ export interface LoginForm {
   password?: string
   key?: string
   passphrase?: string
-  alias?: string
+  /** What to call the server. */
+  name?: string
 }
 
-export class App {
-  /** What the browser asked in a dialog, such as "Discard your changes?". */
-  readonly questions: { type: string; message: string }[] = []
-  /** The answer to the next ones: yes, no, or a text. */
-  answer: boolean | string = true
+/** From this width on, the app shows everything side by side. */
+const LARGE_SCREEN = 1024
 
+export class App {
   readonly sent: ClientMessage[] = []
   readonly received: ServerMessage[] = []
   readonly scriptErrors: string[] = []
   /** How often the page has loaded. */
   loads = 0
+  /** How often the browser warned that leaving the page loses something. */
+  warnings = 0
   private readonly sockets = new Set<WebSocket>()
 
-  // Connect
+  /** What is on top of everything else: a page, a menu or a question. */
+  readonly dialog: Locator
+  // Servers
+  /** The ones under "Servers". */
+  readonly servers: Locator
+  /** The sessions under "Running now". */
+  readonly running: Locator
+  readonly newServerButton: Locator
   readonly connectButton: Locator
   readonly trustButton: Locator
-  /** The servers under "Recent". */
-  readonly recent: Locator
-  /** The sessions under "Running sessions". */
-  readonly running: Locator
   // Terminal
+  /** Each row of keys. */
   readonly keyBar: Locator
   readonly pasteButton: Locator
-  readonly reconnectButton: Locator
-  readonly disconnectButton: Locator
+  /** The strip above the terminal while there is no connection. */
+  readonly offline: Locator
+  readonly tryNowButton: Locator
   // Files
   readonly editor: Locator
   readonly saveButton: Locator
-  readonly savedButton: Locator
+  /** "Saved 21:12" */
+  readonly saved: Locator
   readonly closeButton: Locator
+  /** The strip above the files with changes that aren't on the server. */
+  readonly unsaved: Locator
 
   constructor(readonly page: Page) {
-    const button = (name: string | RegExp) => page.getByRole('button', { name, exact: true })
-    const rowWith = (name: string) => page.getByRole('listitem').filter({ has: button(name) })
-    this.connectButton = button('Connect').first()
-    this.trustButton = button('Trust and connect')
-    this.recent = rowWith('Use')
-    this.running = rowWith('Resume')
+    this.dialog = page.locator('dialog[open]').last()
+    const list = (name: string) =>
+      page.getByRole('region', { name, exact: true }).getByRole('listitem')
+    this.servers = list('Servers')
+    this.running = list('Running now')
+    // A large screen without any servers has both.
+    this.newServerButton = this.button(/^(New server|Add your first server)$/).first()
+    this.connectButton = this.dialog.getByRole('button', { name: 'Connect', exact: true })
+    this.trustButton = this.button('It matches, continue')
     this.keyBar = page.getByRole('toolbar')
-    this.pasteButton = button('Paste from clipboard')
-    this.reconnectButton = button('Reconnect')
-    this.disconnectButton = button(/^Disconnect/)
-    this.editor = page.locator('.cm-content')
-    this.saveButton = button('Save')
-    this.savedButton = button('Saved')
-    this.closeButton = button('Close')
+    this.pasteButton = this.key('Paste')
+    this.offline = page.getByRole('status').filter({ hasText: 'No signal' })
+    this.tryNowButton = this.button('Try now')
+    this.editor = page.locator('.cm-content').filter({ visible: true })
+    this.saveButton = this.button('Save')
+    this.saved = page.getByText(/^Saved \d\d:\d\d$/)
+    this.closeButton = this.button('Close the file')
+    this.unsaved = page.getByText('Not saved yet:')
 
     page.on('load', () => this.loads++)
     page.on('pageerror', (error) => this.scriptErrors.push(error.message))
@@ -71,11 +85,11 @@ export class App {
       socket.on('framesent', collect(this.sent))
       socket.on('framereceived', collect(this.received))
     })
+    // The app has its own questions. The browser asks only this one.
     page.on('dialog', async (dialog) => {
-      const { answer } = this
-      this.questions.push({ type: dialog.type(), message: dialog.message() })
-      if (answer === false) await dialog.dismiss()
-      else await dialog.accept(answer === true ? undefined : answer)
+      expect(dialog.type()).toBe('beforeunload')
+      this.warnings++
+      await dialog.accept()
     })
   }
 
@@ -91,21 +105,17 @@ export class App {
     return tab
   }
 
-  async tab(name: 'Connect' | 'Terminal' | 'Files' | 'Settings'): Promise<void> {
-    await this.tabButton(name).click()
-  }
-
-  tabButton(name: string): Locator {
-    return this.page.locator('nav').getByRole('button', { name })
-  }
-
   button(name: string | RegExp): Locator {
     return this.page.getByRole('button', { name, exact: true })
   }
 
-  /** A field on the Connect screen. */
-  field(placeholder: string | RegExp): Locator {
-    return this.page.getByPlaceholder(placeholder, { exact: true })
+  /** A field of what is on top. */
+  field(label: string | RegExp): Locator {
+    return this.dialog.getByLabel(label, { exact: true })
+  }
+
+  private isLarge(): boolean {
+    return this.page.viewportSize()!.width >= LARGE_SCREEN
   }
 
   /** Adds to the database of the app what earlier visits would have left there. */
@@ -168,35 +178,89 @@ export class App {
     )
   }
 
-  // ───────── Connect ─────────
+  // ───────── Questions, menus and pages ─────────
 
-  /** Fills in what is given, and leaves the rest as it is. */
-  async fillForm({
-    host,
-    port,
-    username,
-    password,
-    key,
-    passphrase,
-    alias,
-  }: LoginForm): Promise<void> {
-    if (alias !== undefined) await this.field('Alias (optional)').fill(alias)
-    if (host !== undefined) await this.field('host.example.com').fill(host)
-    if (port !== undefined) await this.field('22').fill(String(port))
-    if (username !== undefined) await this.field('username').fill(username)
-    if (password !== undefined) {
-      await this.button('Password').click()
-      await this.field('password').fill(password)
-    }
-    if (key !== undefined) {
-      await this.button('Private key').click()
-      await this.field(/BEGIN OPENSSH/).fill(key)
-    }
-    if (passphrase !== undefined) await this.field(/^passphrase/).fill(passphrase)
+  /** Something that the app asks, by its title. */
+  question(title: string | RegExp): Locator {
+    return this.page.getByRole('alertdialog', { name: title })
   }
 
-  /** Presses Connect, as the test user unless told otherwise. */
+  /** Presses one of the buttons below a question. */
+  async answer(title: string | RegExp, button: string): Promise<void> {
+    await this.question(title).getByRole('button', { name: button, exact: true }).click()
+    await expect(this.question(title)).toBeHidden()
+  }
+
+  /** Answers a question that wants a text. */
+  async answerWith(title: string | RegExp, text: string): Promise<void> {
+    await this.question(title).getByRole('textbox').fill(text)
+    await this.page.keyboard.press('Enter')
+    await expect(this.question(title)).toBeHidden()
+  }
+
+  /** There is no question waiting for an answer. */
+  async asksNothing(): Promise<void> {
+    await expect(this.page.getByRole('alertdialog')).toHaveCount(0)
+  }
+
+  /** Chooses something in the menu that is open. */
+  async choose(what: string | RegExp): Promise<void> {
+    await this.dialog.getByRole('button', { name: what, exact: true }).click()
+  }
+
+  async openSettings(page?: 'Key bar' | 'Trusted servers'): Promise<void> {
+    await this.home()
+    await this.button('Settings').click()
+    if (page) await this.choose(new RegExp(`^${page}`))
+  }
+
+  async closePage(): Promise<void> {
+    await this.choose(/^(Back|Close)$/)
+  }
+
+  // ───────── Servers ─────────
+
+  /** Goes to the list of servers, which a large screen always shows. */
+  async home(): Promise<void> {
+    const back = this.button('Back to servers')
+    if (await back.isVisible()) await back.click()
+    await expect(this.page.getByRole('heading', { name: 'TapSSH' })).toBeVisible()
+  }
+
+  /** Goes back to the session that this tab shows, or to another one that is running. */
+  async continue(name: string): Promise<void> {
+    await this.button(`Continue ${name}`).click()
+  }
+
+  /** Fills in what is given, and leaves the rest as it is. */
+  async fillForm(form: LoginForm): Promise<void> {
+    const { host, port, username, password, key, passphrase, name } = form
+    if (username !== undefined) await this.field('User').fill(username)
+    if (host !== undefined) await this.field('Host').fill(host)
+    if (port !== undefined) await this.field('Port').fill(String(port))
+    if (password !== undefined) {
+      await this.choose('Password')
+      await this.field('Password').fill(password)
+    }
+    if (key !== undefined) {
+      await this.choose('Private key')
+      await this.pickKey(key)
+    }
+    if (passphrase !== undefined) await this.field(/^Passphrase/).fill(passphrase)
+    if (name !== undefined) await this.field(/^Name/).fill(name)
+  }
+
+  async pickKey(key: string, name = 'id_ed25519'): Promise<void> {
+    const file = { name, mimeType: 'application/octet-stream', buffer: Buffer.from(key) }
+    await this.dialog.locator('input[type=file]').setInputFiles(file)
+  }
+
+  /** Fills in the form for a new server and presses Connect, as the test user unless told otherwise. */
   async startLogin(form: LoginForm): Promise<void> {
+    if (!(await this.page.getByRole('dialog', { name: 'New server' }).isVisible())) {
+      await this.home()
+      await this.newServerButton.click()
+    }
     const secret = form.key === undefined ? { password: PASSWORD } : {}
     await this.fillForm({ host: HOST, username: USERNAME, ...secret, ...form })
     await this.connectButton.click()
@@ -215,14 +279,56 @@ export class App {
     await this.prompt()
   }
 
-  /** Waits until the app says that the session has ended, and returns the reason. */
+  /** Taps a server in the list, and logs in there. */
+  async loginAgain(name: string, password = PASSWORD): Promise<void> {
+    await this.servers.filter({ hasText: name }).getByRole('button').first().click()
+    await this.field('Password').fill(password)
+    await this.connectButton.click()
+    await this.prompt()
+  }
+
+  /** Waits until a login has failed, and returns what the app says about it. */
+  async loginProblem(timeout = 15_000): Promise<string> {
+    const problem = this.dialog.getByRole('alert')
+    await expect(problem).toBeVisible({ timeout })
+    return problem.innerText()
+  }
+
+  /** Presses Disconnect. The app asks before it does that. */
+  async pressDisconnect(): Promise<void> {
+    if (!this.isLarge()) await this.openSessionMenu()
+    await this.button(/^Disconnect/).click()
+  }
+
+  async disconnect(): Promise<void> {
+    await this.pressDisconnect()
+    await this.answer(/^End the session on/, 'End session')
+  }
+
+  /** Waits until the app says that the session has ended, and returns why. */
   async sessionEnded(timeout = 15_000): Promise<string> {
-    const message = this.page.getByText(/^Session ended:/).filter({ visible: true })
-    await expect(message).toBeVisible({ timeout })
-    return message.innerText()
+    const panel = this.page.getByRole('region', { name: 'Session ended' })
+    await expect(panel).toBeVisible({ timeout })
+    return panel.getByRole('status').innerText()
   }
 
   // ───────── Terminal ─────────
+
+  /** Shows the terminal or the files. A large screen shows both. */
+  async tab(name: 'Terminal' | 'Files'): Promise<void> {
+    if (this.isLarge()) return
+    const tabs = this.page.getByRole('group', { name: 'View' })
+    // On its side, a phone only has a button for the other one.
+    const bar = this.page.getByRole('navigation', { name: 'Workspace' })
+    await expect(tabs.or(bar)).toBeVisible()
+    const button = tabs.or(bar).getByRole('button', { name, exact: true })
+    if (await button.isVisible()) await button.click()
+  }
+
+  /** Opens the menu behind the name of the server, on a phone. */
+  async openSessionMenu(): Promise<void> {
+    await this.button(/^Sessions, now/).click()
+  }
 
   /** The lines on the screen that have something on them. */
   async lines(): Promise<string[]> {
@@ -230,9 +336,9 @@ export class App {
     return rows.map((row) => row.replaceAll('\u00a0', ' ').trimEnd()).filter(Boolean)
   }
 
-  /** The number in the prompt, or null while a program runs. */
+  /** The number in the prompt, or null while a program runs or something else is in front. */
   async promptNumber(): Promise<number | null> {
-    if (await this.page.locator('[inert] .xterm').count()) return null
+    if (await this.page.locator('dialog[open], [inert] .xterm').count()) return null
     const prompt = /^(\d+)\$$/.exec((await this.lines()).at(-1) ?? '')
     return prompt && Number(prompt[1])
   }
@@ -269,7 +375,7 @@ export class App {
       .join('')
   }
 
-  key(label: string): Locator {
+  key(label: string | RegExp): Locator {
     return this.keyBar.getByRole('button', { name: label, exact: true })
   }
 
@@ -278,15 +384,26 @@ export class App {
     await this.page.evaluate((text) => navigator.clipboard.writeText(text), text)
   }
 
+  copied(): Promise<string> {
+    return this.page.evaluate(() => navigator.clipboard.readText())
+  }
+
   // ───────── Files ─────────
 
-  /** Opens a folder in Files, from the top. */
+  /** Goes to a folder in Files by typing where it is. */
   async browse(path: string): Promise<void> {
     await this.tab('Files')
-    for (const name of path.split('/').filter(Boolean)) {
-      await this.openEntry(name)
-      await expect(this.button(name).first()).toBeVisible()
-    }
+    await this.button(/^Folder /).click()
+    await this.choose('Type a path')
+    await this.answerWith('Go to a folder', path)
+    await this.isIn(basename(path))
+  }
+
+  /** Waits until Files shows a folder with this name. */
+  async isIn(folder: string): Promise<void> {
+    await expect(this.button(/^Folder /)).toHaveAccessibleName(
+      new RegExp(`^Folder (.*/)?${folder}, choose`),
+    )
   }
 
   entry(name: string): Locator {
@@ -299,21 +416,42 @@ export class App {
     await this.entry(name).getByRole('button').first().click()
   }
 
-  /** Picks something from the menu of a file. */
-  async action(name: string, what: 'Download' | 'Rename' | 'Delete'): Promise<void> {
-    await this.button(`Actions for ${name}`).click()
-    await this.page.getByRole('button', { name: new RegExp(` ${what}$`) }).click()
+  /** Chooses something from the menu of a file or folder. */
+  async action(name: string, what: string): Promise<void> {
+    await this.button(`More for ${name}`).click()
+    await this.choose(what)
+    if (what !== 'Delete') return
+    await expect(this.dialog.getByText(/^Delete (file|folder)\?/)).toBeVisible()
+    await this.choose('Delete')
   }
 
-  async upload(name: string, contents: string | Buffer): Promise<void> {
-    const file = { name, mimeType: 'application/octet-stream', buffer: Buffer.from(contents) }
-    await this.page.setInputFiles('input[type=file]', file)
+  /** Uploads files, given as their names with what is in them. */
+  async upload(files: { [name: string]: string | Buffer }): Promise<void> {
+    await this.page.getByLabel('Files to upload').setInputFiles(
+      Object.entries(files).map(([name, contents]) => ({
+        name,
+        mimeType: 'application/octet-stream',
+        buffer: Buffer.from(contents),
+      })),
+    )
+  }
+
+  async refresh(): Promise<void> {
+    await this.button('Sort').click()
+    await this.choose('Refresh')
   }
 
   /** Opens a file of a folder in the editor. */
   async edit(folder: { path: string }, name: string): Promise<void> {
     await this.browse(folder.path)
     await this.openEntry(name)
+    await expect(this.editor).toBeVisible()
+  }
+
+  /** Opens a file from the strip with unsaved changes. */
+  async openUnsaved(path: string): Promise<void> {
+    await expect(this.unsaved).toBeVisible()
+    await this.button(new RegExp(`(^|/)${basename(path)}$`)).click()
     await expect(this.editor).toBeVisible()
   }
 
@@ -332,6 +470,7 @@ export class App {
 
   async save(): Promise<void> {
     await this.saveButton.click()
-    await expect(this.savedButton).toBeVisible()
+    await expect(this.saved).toBeVisible()
+    await expect(this.saveButton).toBeDisabled()
   }
 }

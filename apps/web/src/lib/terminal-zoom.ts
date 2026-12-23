@@ -1,4 +1,4 @@
-import { useUIStore } from '../store/ui'
+import { clampFontSize, useUIStore } from '../store/ui'
 
 /**
  * xterm.js has no zoom of its own. Two fingers on the terminal, or Ctrl/Cmd and
@@ -6,7 +6,7 @@ import { useUIStore } from '../store/ui'
  */
 export function enableZoom(host: HTMLElement): () => void {
   const size = () => useUIStore.getState().terminalFontSize
-  const setSize = (n: number) => useUIStore.getState().setTerminalFontSize(n)
+  const setSize = (n: number) => useUIStore.getState().choose('terminalFontSize', clampFontSize(n))
   let pinch: { distance: number; size: number } | null = null
 
   const onTouchStart = (ev: TouchEvent) => {

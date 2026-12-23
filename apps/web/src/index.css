@@ -1,92 +1,411 @@
 @import 'tailwindcss';
+@import './fonts/fonts.css';
 
-/* TapSSH theme tokens. Mobile-first; dark default. */
+/* The look: a harbour at dusk, painted by hand. art/ has the painter. */
+@theme {
+  --font-sans: 'Nunito', ui-sans-serif, system-ui, sans-serif;
+  --font-fun: 'Lilita One', 'Nunito', system-ui, sans-serif;
+  --font-mono:
+    'JetBrains Mono', 'JetBrains Mono Symbols', ui-monospace, Menlo, 'DejaVu Sans Mono', monospace;
+
+  --color-ink: #2c1f47;
+  --color-brown: #6a4a4a;
+  --color-cream: #fff6df;
+  --color-sand: #d9b07c;
+  --color-gold: #ffd23f;
+  --color-butter: #ffedb3;
+  --color-leaf: #2d6a35;
+  --color-rust: #a92c34;
+  --color-sea: #0d4a74;
+  --color-deep: #0c2f55;
+  --color-night: #101c2b;
+}
+
 :root {
-  --tap-bg: #0b0f17;
-  --tap-bg-elev: #131826;
-  --tap-border: #1f2837;
-  --tap-text: #e5e7eb;
-  --tap-text-mute: #9aa4b2;
-  --tap-accent: #38bdf8;
-  --tap-danger: #f87171;
-  --tap-ok: #34d399;
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
 }
 
 html,
 body,
 #root {
-  /* Use the visual viewport height when available so the layout collapses
-   * around the on-screen keyboard. The hook in store/ui.ts updates --app-h
-   * via visualViewport.resize. Falls back to 100dvh (modern browsers) and
-   * 100vh (older). */
+  /* What the on-screen keyboard leaves of the screen. See useViewportSync. */
   height: var(--app-h, 100dvh);
+}
+
+body {
+  overflow: hidden;
+  background: var(--color-sea);
+  color: var(--color-ink);
+  font-weight: 700;
+  -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior: none;
 }
 
 #root {
   position: relative;
   top: var(--app-top, 0);
+  isolation: isolate;
 }
 
-body {
-  background: var(--tap-bg);
-  color: var(--tap-text);
-  -webkit-font-smoothing: antialiased;
-  font-family:
-    ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
-}
-
-/* Min touch target 44px. */
-.tap-btn {
-  min-height: 44px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0 16px;
-  border-radius: 10px;
-  font-weight: 500;
-  background: var(--tap-bg-elev);
-  color: var(--tap-text);
-  border: 1px solid var(--tap-border);
-  transition: filter 120ms ease;
-}
-.tap-btn:hover {
-  filter: brightness(1.15);
-}
-.tap-btn:active {
-  filter: brightness(0.95);
-}
-.tap-btn-primary {
-  background: var(--tap-accent);
-  color: #042033;
-  border: none;
-}
-
-.tap-input {
-  min-height: 44px;
-  width: 100%;
-  padding: 0 14px;
-  border-radius: 10px;
-  background: var(--tap-bg-elev);
-  border: 1px solid var(--tap-border);
-  color: var(--tap-text);
-  font-size: 16px; /* prevents iOS zoom on focus */
-}
-.tap-input:focus {
-  outline: 2px solid var(--tap-accent);
-  outline-offset: 1px;
-}
-
-.tap-card {
-  background: var(--tap-bg-elev);
-  border: 1px solid var(--tap-border);
-  border-radius: 12px;
-}
-
-@supports (padding: max(0px)) {
-  .safe-bottom {
-    padding-bottom: max(env(safe-area-inset-bottom), 0px);
+@layer base {
+  /* The editor has a cursor to show that. */
+  :focus-visible:not(.cm-content) {
+    outline: 3px solid #fff;
+    outline-offset: 1px;
+    border-radius: 14px;
+    box-shadow: 0 0 0 6px var(--color-ink);
   }
+  .cm-content {
+    outline: none;
+  }
+  button,
+  label {
+    touch-action: manipulation;
+  }
+}
+
+@layer components {
+  /* ───────── Text ───────── */
+
+  /*
+   * An outline from shadows in every direction. A stroke would do it in one
+   * line, but older versions of Chrome draw that on top of the letters.
+   */
+  .outlined,
+  .section-label {
+    text-shadow:
+      var(--o) 0 0 var(--outline),
+      calc(-1 * var(--o)) 0 0 var(--outline),
+      0 var(--o) 0 var(--outline),
+      0 calc(-1 * var(--o)) 0 var(--outline),
+      var(--d) var(--d) 0 var(--outline),
+      calc(-1 * var(--d)) var(--d) 0 var(--outline),
+      var(--d) calc(-1 * var(--d)) 0 var(--outline),
+      calc(-1 * var(--d)) calc(-1 * var(--d)) 0 var(--outline),
+      0 var(--under) 0 var(--outline);
+  }
+  .outlined {
+    --outline: var(--color-ink);
+    --o: 0.075em;
+    --d: 0.053em;
+    --under: 0.14em;
+  }
+  /* A heading on the water. */
+  .section-label {
+    --outline: var(--color-deep);
+    --o: 1.6px;
+    --d: 1.2px;
+    --under: 2px;
+    font-size: 17px;
+    font-weight: 900;
+    line-height: 1.5;
+    color: var(--color-cream);
+  }
+
+  .on-water {
+    color: var(--color-cream);
+    text-shadow: 0 1px 3px var(--color-deep);
+  }
+
+  /* ───────── Painted pieces ───────── */
+
+  /*
+   * Each picture is three times its size on screen. Its corners keep their
+   * size, and what is between them stretches.
+   */
+  .board,
+  .board-lit,
+  .button,
+  .key,
+  .well,
+  .sheet {
+    border: 0 solid transparent;
+    background: none;
+  }
+  .board {
+    border-image: url('./art/paper.webp') 72 72 84 72 fill / 24px 24px 28px 24px;
+  }
+  .board-lit {
+    border-image: url('./art/lit.webp') 72 72 84 72 fill / 24px 24px 28px 24px;
+  }
+  .sheet {
+    border-image: url('./art/sheet.webp') 120 90 12 90 fill / 40px 30px 4px 30px;
+  }
+  .well {
+    border-image: url('./art/well.webp') 54 fill / 18px;
+  }
+  .well-wrong {
+    border-image-source: url('./art/well-wrong.webp');
+  }
+  /* The ring belongs around all of it, not only around the text. */
+  .well:focus-within {
+    border-radius: 18px;
+    outline: 3px solid var(--color-gold);
+    outline-offset: -1px;
+    box-shadow: none;
+  }
+  .well input {
+    outline: none;
+    box-shadow: none;
+    scroll-margin-block: 20px; /* Not right at the edge when the keyboard opens. */
+  }
+
+  .button {
+    --piece: url('./art/cream.webp');
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    min-height: 52px;
+    padding: 0 18px 7px;
+    border-image: var(--piece) 60 66 72 66 fill / 20px 22px 24px 22px;
+    font-family: var(--font-fun);
+    font-size: 18px;
+    font-weight: 400;
+    letter-spacing: 0.015em;
+    line-height: 1.15;
+    text-align: center;
+    color: var(--color-ink);
+    cursor: pointer;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+  .button-yellow {
+    --piece: url('./art/yellow.webp');
+  }
+  .button-coral {
+    --piece: url('./art/coral.webp');
+    color: #fff;
+  }
+  .button-night {
+    --piece: url('./art/night.webp');
+    color: var(--color-cream);
+  }
+
+  .key {
+    --piece: url('./art/key-cream.webp');
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    height: 46px;
+    min-width: 0;
+    padding: 0 0 5px;
+    border-image: var(--piece) 45 45 57 45 fill / 15px 15px 19px 15px;
+    font-size: 16px;
+    font-weight: 900;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+  .key-yellow {
+    --piece: url('./art/key-yellow.webp');
+  }
+  .key-butter {
+    --piece: url('./art/key-butter.webp');
+  }
+
+  .round {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 48px;
+    height: 48px;
+    padding-bottom: 2px;
+    background: url('./art/round.webp') center / 100% 100%;
+    cursor: pointer;
+  }
+
+  /* A button without a piece of its own, on top of one. */
+  .plain {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    min-width: 44px;
+    min-height: 44px;
+    border-radius: 14px;
+    cursor: pointer;
+  }
+
+  .button:active,
+  .key:active,
+  .round:active {
+    transform: translateY(2px);
+    filter: brightness(0.95);
+  }
+  .plain:active,
+  .row:active {
+    background-color: rgb(106 74 74 / 0.13);
+  }
+  :is(.button, .key, .round, .plain):disabled {
+    opacity: 0.5;
+    filter: saturate(0.4);
+    transform: none;
+    cursor: default;
+  }
+  @media (hover: hover) {
+    :is(.button, .key, .round):enabled:hover:not(:active) {
+      filter: brightness(1.05);
+    }
+    :is(.plain, .row):enabled:hover:not(:active) {
+      background-color: rgb(106 74 74 / 0.08);
+    }
+  }
+
+  /* A dashed line, drawn by hand. */
+  .stitched + .stitched,
+  .stitch {
+    background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='318' height='6' viewBox='0 0 318 6'%3E%3Cpath d='M2 3q40-2 80 0t80 0 80 0 74 0' fill='none' stroke='%23d9b07c' stroke-width='2.4' stroke-linecap='round' stroke-dasharray='26 5 60 4 40 6'/%3E%3C/svg%3E")
+      center top / 100% 6px no-repeat;
+  }
+
+  /* ───────── Layers ───────── */
+
+  .layer {
+    position: fixed;
+    inset: auto;
+    top: var(--app-top, 0);
+    left: 0;
+    width: 100%;
+    height: var(--app-h, 100dvh);
+    max-width: none;
+    max-height: none;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    overflow: hidden;
+    background: none;
+    color: var(--color-ink);
+    outline: none;
+    box-shadow: none;
+  }
+  .layer[open] {
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    align-items: center;
+  }
+  .layer::backdrop {
+    background: rgb(9 22 48 / 0.6);
+    animation: fade-in 0.15s;
+  }
+  .sheet-panel {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    max-width: 560px;
+    max-height: calc(100% - 20px);
+    animation: rise 0.22s cubic-bezier(0.2, 0.9, 0.3, 1.1);
+  }
+
+  .note {
+    position: fixed;
+    inset: auto auto auto 50%;
+    top: calc(var(--app-top, 0px) + env(safe-area-inset-top) + 78px);
+    max-width: calc(100% - 32px);
+    padding: 9px 20px 10px;
+    translate: -50%;
+    border: 3px solid var(--color-ink);
+    border-radius: 16px;
+    background: var(--color-butter);
+    color: var(--color-ink);
+    font-size: 16px;
+    font-weight: 800;
+  }
+  .note:popover-open {
+    animation: rise 0.2s;
+  }
+
+  /* ───────── Water ───────── */
+
+  .head {
+    background: url('./art/head.webp') center bottom / 100% 100%;
+  }
+  .parchment {
+    background: #fdf0cf url('./art/parchment.webp') center top / 320px;
+  }
+  .deck {
+    background: url('./art/deck.webp') center top / 100% 100%;
+  }
+  /* The harbour, from the sky down. */
+  .harbour {
+    background: var(--color-sea) url('./art/harbour.webp') center top / cover no-repeat;
+  }
+  /* A phone on its side has room for the boat between the title and the button. */
+  @media (orientation: landscape) and (max-height: 480px) {
+    .harbour {
+      background-position-y: -17.8vw;
+    }
+  }
+  /* Only its water. */
+  .water {
+    background: var(--color-sea) url('./art/harbour.webp') center bottom / auto 165% no-repeat;
+  }
+  @media (min-aspect-ratio: 3/4) {
+    .layer.water {
+      background-size: 100% auto;
+    }
+  }
+
+  .no-scrollbar {
+    scrollbar-width: none;
+  }
+
+  /* Clear of the notch and rounded corners of the screen. */
   .safe-top {
-    padding-top: max(env(safe-area-inset-top), 0px);
+    padding-top: env(safe-area-inset-top);
+  }
+  .safe-x {
+    padding-left: env(safe-area-inset-left);
+    padding-right: env(safe-area-inset-right);
+  }
+
+  /* For what usually is gone before anyone would read it. */
+  .late {
+    animation: fade-in 0.2s 0.8s backwards;
+  }
+
+  /* Three dots, for something that is under way. */
+  .dots {
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background: currentColor;
+    box-shadow:
+      -6px 0 currentColor,
+      6px 0 currentColor;
+    animation: pulse 1.2s infinite;
+  }
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+@keyframes rise {
+  from {
+    transform: translateY(40px);
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after,
+  ::backdrop {
+    animation: none !important;
+    transition: none !important;
   }
 }

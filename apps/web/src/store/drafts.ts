@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import type { FileVersion } from '@tapssh/shared'
+import { basename } from '../lib/path'
 import type { TextFormat } from '../lib/text-file'
 
 /**
@@ -31,8 +32,7 @@ interface DraftsState {
 
 const KEY = 'tapssh.drafts.v1'
 
-const isFor = (target: string, path: string) => (d: Draft) =>
-  d.target === target && d.path === path
+const isFor = (target: string, path: string) => (d: Draft) => d.target === target && d.path === path
 
 export const useDraftsStore = create<DraftsState>((set) => ({
   drafts: readDrafts(),
@@ -47,6 +47,17 @@ export const useDraftsStore = create<DraftsState>((set) => ({
 
 export function findDraft(target: string, path: string): Draft | undefined {
   return useDraftsStore.getState().drafts.find(isFor(target, path))
+}
+
+/** What to know before a session ends, as a sentence. Empty when everything is saved. */
+export function describeUnsaved(target: string): string {
+  const names = useDraftsStore
+    .getState()
+    .drafts.filter((d) => d.target === target)
+    .map((d) => basename(d.path))
+  if (names.length === 0) return ''
+  const what = `${new Intl.ListFormat('en').format(names)} ${names.length === 1 ? 'is' : 'are'}`
+  return `${what} not saved yet. The changes stay in this tab, for when you sign in here again.`
 }
 
 function readDrafts(): Draft[] {

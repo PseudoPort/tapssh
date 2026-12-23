@@ -13,6 +13,7 @@ import { EditorState, Compartment, type Extension } from '@codemirror/state'
 import {
   EditorView,
   highlightActiveLine,
+  highlightActiveLineGutter,
   highlightSpecialChars,
   keymap,
   lineNumbers,
@@ -22,23 +23,37 @@ import {
   history,
   historyKeymap,
   indentWithTab,
+  redo,
+  undo,
 } from '@codemirror/commands'
 import {
   bracketMatching,
-  defaultHighlightStyle,
   foldGutter,
   foldKeymap,
   indentOnInput,
-  syntaxHighlighting,
 } from '@codemirror/language'
-import { highlightSelectionMatches, searchKeymap } from '@codemirror/search'
+import {
+  closeSearchPanel,
+  highlightSelectionMatches,
+  openSearchPanel,
+  search,
+  searchKeymap,
+  searchPanelOpen,
+} from '@codemirror/search'
 import { closeBrackets, closeBracketsKeymap } from '@codemirror/autocomplete'
-import { oneDark } from '@codemirror/theme-one-dark'
+import { editorLook } from '../lib/editor-looks'
+import { useUIStore, type Look } from '../store/ui'
+import { Cap } from './Cap'
 
 export interface EditorProps {
   initialDoc: string
   filename: string
   fontSize: number
+  look: Look
+  /** Shows a row of keys that phones don't have. */
+  keys: boolean
+  /** With one to save, when there is no other button for that. */
+  saveKey: boolean
   readOnly?: boolean
   /** Leave carriage returns in the text instead of treating them as line breaks. */
   keepCarriageReturns?: boolean
@@ -46,23 +61,25 @@ export interface EditorProps {
   onChange: (doc: string) => void
   /** Called when the user hits Cmd/Ctrl+S inside the editor. */
   onSaveShortcut?: () => void
-  className?: string
 }
 
 export function Editor({
   initialDoc,
   filename,
   fontSize,
+  look,
+  keys,
+  saveKey,
   readOnly = false,
   keepCarriageReturns = false,
   onChange,
   onSaveShortcut,
-  className,
 }: EditorProps) {
   const hostRef = useRef<HTMLDivElement | null>(null)
   const viewRef = useRef<EditorView | null>(null)
   const langCompartment = useRef(new Compartment())
   const fontCompartment = useRef(new Compartment())
+  const lookCompartment = useRef(new Compartment())
   // Keep the latest onChange/onSaveShortcut in refs so we don't have to
   // rebuild the EditorView on every parent render.
   const onChangeRef = useRef(onChange)
@@ -97,11 +114,11 @@ export function Editor({
       indentOnInput(),
       bracketMatching(),
       closeBrackets(),
+      search({ top: true }),
       highlightSelectionMatches(),
       highlightActiveLine(),
+      highlightActiveLineGutter(),
       EditorView.lineWrapping,
-      syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
-      oneDark,
       saveKeymap,
       keymap.of([
         ...closeBracketsKeymap,
@@ -114,25 +131,9 @@ export function Editor({
       updateListener,
       langCompartment.current.of([]),
       fontCompartment.current.of(fontTheme(fontSize)),
+      lookCompartment.current.of(editorLook(look)),
       readOnly ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : [],
       keepCarriageReturns ? EditorState.lineSeparator.of('\n') : [],
-      EditorView.theme({
-        '&': {
-          height: '100%',
-        },
-        '.cm-scroller': {
-          fontFamily:
-            'ui-monospace, "JetBrains Mono", "Cascadia Code", Menlo, Consolas, monospace',
-        },
-        '.cm-content': {
-          paddingTop: '8px',
-          paddingBottom: '8px',
-        },
-        '.cm-gutters': {
-          backgroundColor: '#0b0f17',
-          borderRight: '1px solid #1f2937',
-        },
-      }),
     ]
 
     const view = new EditorView({
@@ -144,12 +145,20 @@ export function Editor({
     })
     viewRef.current = view
 
+    // The keyboard may have covered the line that it was opened for.
+    const observer = new ResizeObserver(() => {
+      if (!useUIStore.getState().keyboardOpen || !view.hasFocus) return
+      view.dispatch({ effects: EditorView.scrollIntoView(view.state.selection.main) })
+    })
+    observer.observe(hostRef.current)
+
     return () => {
+      observer.disconnect()
       view.destroy()
       viewRef.current = null
     }
-    // initialDoc and the options are captured at mount. FilesScreen gives every
-    // file its own FileEditor, and so its own instance of this one.
+    // initialDoc and the options are captured at mount. Every open file has its
+    // own FileEditor, and so its own instance of this one.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -158,6 +167,12 @@ export function Editor({
       effects: fontCompartment.current.reconfigure(fontTheme(fontSize)),
     })
   }, [fontSize])
+
+  useEffect(() => {
+    viewRef.current?.dispatch({
+      effects: lookCompartment.current.reconfigure(editorLook(look)),
+    })
+  }, [look])
 
   // Lazy-load and apply the language extension matching the filename.
   useEffect(() => {
@@ -174,7 +189,37 @@ export function Editor({
     return () => { cancelled = true }
   }, [filename])
 
-  return <div ref={hostRef} className={className ?? 'h-full w-full'} />
+  const type = (text: string) => {
+    const view = viewRef.current!
+    view.dispatch(view.state.replaceSelection(text), { userEvent: 'input.type' })
+  }
+
+  return (
+    <div className="flex h-full flex-col">
+      <div ref={hostRef} className="min-h-0 flex-1" />
+      {keys && !readOnly && (
+        <div
+          role="toolbar"
+          aria-label="Keys"
+          className="deck grid shrink-0 auto-cols-fr grid-flow-col gap-[3px] px-1.5 pt-3 pb-[max(6px,var(--safe-bottom))]"
+        >
+          <Cap label="Tab" onPress={() => indentWithTab.run!(viewRef.current!)} />
+          <Cap label="Undo" icon="undo" onPress={() => undo(viewRef.current!)} />
+          <Cap label="Redo" icon="redo" onPress={() => redo(viewRef.current!)} />
+          <Cap label="Find" icon="search" onPress={() => toggleSearch(viewRef.current!)} />
+          {['{', '}', '(', ')'].map((sign) => (
+            <Cap key={sign} label={sign} className="font-mono text-lg" onPress={() => type(sign)} />
+          ))}
+          {saveKey && <Cap label="Save" tone="yellow" onPress={() => onSaveRef.current?.()} />}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function toggleSearch(view: EditorView): void {
+  if (searchPanelOpen(view.state)) closeSearchPanel(view)
+  else openSearchPanel(view)
 }
 
 function fontTheme(size: number): Extension {

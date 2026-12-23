@@ -21,13 +21,13 @@ test('the page reloads once when the terminal is missing', async ({ app, server 
   const deployed = await withhold(app, /assets\/xterm-.*\.js/)
   const { loads } = app
   await app.startLogin({ port: server.port })
+  await app.trustButton.click()
   await expect(app.page.getByText(/^The terminal failed to load/)).toBeVisible()
   await app.page.waitForTimeout(1500)
   expect(app.loads, 'once, not over and over').toBe(loads + 1)
 
   deployed()
   await app.button('Reload').click()
-  await app.trustButton.click()
   await app.prompt()
 })
 
@@ -35,12 +35,12 @@ test('a terminal that cannot be loaded says so', async ({ app, server }) => {
   const reachable = await withhold(app, /assets\/(xterm|addon-fit)/, 'unreachable')
   const { loads } = app
   await app.startLogin({ port: server.port })
+  await app.trustButton.click()
   await expect(app.page.getByText(/^The terminal failed to load/)).toBeVisible()
   await expect(app.button('Reload')).toBeVisible()
   expect(app.loads).toBeLessThanOrEqual(loads + 1)
   reachable()
   await app.button('Reload').click()
-  await app.trustButton.click()
   await app.prompt()
 })
 
@@ -58,17 +58,15 @@ test('the page reloads when the editor is missing, and keeps unsaved changes', a
   await app.prompt()
 
   const deployed = await withhold(app, /assets\/Editor-/)
-  const { loads } = app
-  app.questions.length = 0
+  const { loads, warnings } = app
   await app.tab('Files')
-  await app.button(folder.at('file.txt')).click()
+  await app.button(/\/file\.txt$/).click()
   await expect.poll(() => app.loads).toBe(loads + 1)
   deployed()
-  expect(app.questions, 'it asks nothing, because nothing gets lost').toEqual([])
+  expect(app.warnings, 'nothing gets lost, so the browser does not warn').toBe(warnings)
 
   await app.prompt()
   await app.tab('Files')
-  await app.button(folder.at('file.txt')).click()
-  await expect(app.editor).toBeVisible()
+  await app.openUnsaved('file.txt')
   expect(await app.editorText()).toBe('original\nmine')
 })
