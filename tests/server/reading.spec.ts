@@ -41,6 +41,18 @@ test('things that are not files are refused instead of read for ever', async ({
   expect(await session.list(folder.path)).toContain('pipe')
 })
 
+test('a relative path starts in the home folder, and the answer says where that is', async ({
+  server,
+}) => {
+  const session = await connect(server)
+  const list = (path: string) => session.request<'list'>({ type: 'sftp.list', path })
+  const home = await list('.')
+  expect(home.path).toBe('/home/tester')
+  expect(home.entries.map((entry) => entry.name)).toContain('.bashrc')
+  expect((await list('../tester/../../etc/ssh')).path).toBe('/etc/ssh')
+  await expect(list('nothing-here')).rejects.toMatchObject({ code: 'not-found' })
+})
+
 test('a link tells what it points to', async ({ server, folder }) => {
   folder.sh(
     'mkdir folder; echo x > file; mkfifo pipe; for name in folder file pipe nothing; do ln -s $name to-$name; done',

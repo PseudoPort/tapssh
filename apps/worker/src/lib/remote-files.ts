@@ -126,8 +126,9 @@ export class RemoteFiles {
     const sftp = await this.channel()
     switch (request.type) {
       case 'sftp.list': {
-        const entries = await list(sftp, request.path)
-        return { op: 'list', path: request.path, entries }
+        let { path } = request
+        if (!path.startsWith('/')) path = await call(sftp, (done) => sftp.realpath(path, done))
+        return { op: 'list', path, entries: await list(sftp, path) }
       }
       case 'sftp.stat':
         return { op: 'stat', stat: describe(await call(sftp, (done) => sftp.stat(request.path, done))) }

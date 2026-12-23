@@ -120,6 +120,7 @@ export type ClientMessage =
  *        closing the handle before that throws the new contents away.
  */
 export type SftpRequest =
+  /** A relative path starts in the home folder. The answer has the absolute one. */
   | { type: 'sftp.list'; requestId: string; path: string }
   | { type: 'sftp.stat'; requestId: string; path: string }
   | { type: 'sftp.rename'; requestId: string; from: string; to: string }
