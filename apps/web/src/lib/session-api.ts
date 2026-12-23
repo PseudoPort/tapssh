@@ -56,9 +56,10 @@ export async function probeSession(sessionId: string): Promise<SessionProbe> {
       signal: AbortSignal.timeout(8_000),
     })
     if (isHiccup(resp)) return { state: 'unreachable' }
-    const session = (await resp.json().catch(() => null)) as SessionState | null
-    if (resp.ok && session) return { state: 'alive', status: session.status }
-    return { state: 'gone', reason: session?.closedReason ?? null }
+    // Fails if the connection broke in the middle, or if it isn't the worker's answer.
+    const session = (await resp.json()) as SessionState
+    if (resp.ok) return { state: 'alive', status: session.status }
+    return { state: 'gone', reason: session.closedReason ?? null }
   } catch {
     return { state: 'unreachable' }
   }

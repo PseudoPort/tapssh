@@ -412,8 +412,9 @@ test.describe('the text of the terminal', () => {
 test('every script can be typed and pasted', async ({ app, server }) => {
   await app.login(server)
   for (const text of ['é', '€', '’', 'ا', '中', '😀', 'ß', 'ñ', 'Привет', 'สวัสดี']) {
-    await app.type('clear; read -r x; printf %s "$x" | od -An -v -tx1 | tr -d " \\n"; echo\n')
-    await expect.poll(() => app.promptNumber()).toBeNull()
+    await app.type('clear; read -rp Now: x; printf %s "$x" | od -An -v -tx1 | tr -d " \\n"; echo\n')
+    // Before that, Enter doesn't reach `read` as the end of a line.
+    await expect.poll(() => app.lines()).toEqual(['Now:'])
     await app.page.keyboard.insertText(text)
     await app.type('\n')
     await expect.poll(() => app.lines(), text).toContain(Buffer.from(text).toString('hex'))

@@ -295,6 +295,24 @@ test.describe('two browser tabs', () => {
   })
 })
 
+test.describe('an answer that breaks off', () => {
+  test('does not end the session on the screen', async ({ app, network }) => {
+    network.breakOff()
+    await untilResumed(app, () => network.cut())
+    expect(await app.run('echo still here')).toEqual(['still here'])
+  })
+
+  test('does not take a session off the list', async ({ app, network }) => {
+    network.breakOff()
+    const brokenOff = app.page.waitForEvent('requestfailed')
+    await app.home()
+    expect((await brokenOff).url()).toContain('/state')
+    await app.page.waitForTimeout(500)
+    await app.continue('tester@testbox')
+    expect(await app.run('echo still here')).toEqual(['still here'])
+  })
+})
+
 test.describe('without a network', () => {
   test('Disconnect says that the session is still running', async ({ app, network }) => {
     const id = await app.sessionId()

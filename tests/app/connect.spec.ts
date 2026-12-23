@@ -272,6 +272,15 @@ test.describe('a login that fails', () => {
     await expect(app.field('Port')).toHaveValue(String(port))
   })
 
+  test('because the connection to TapSSH breaks says so', async ({ app, server, network }) => {
+    network.breakOff()
+    await app.startLogin(server)
+    expect(await app.loginProblem()).toMatch(/TapSSH could not be reached/)
+    await app.choose('Try again')
+    await app.trustButton.click()
+    await app.prompt()
+  })
+
   test('because the address is private says so', async ({ app }) => {
     await app.startLogin({ host: '10.0.0.1', port: 22 })
     expect(await app.loginProblem()).toMatch(/inside a private network/)

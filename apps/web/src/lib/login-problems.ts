@@ -55,7 +55,7 @@ export function explainProblem(reason: string | null, login: Login): LoginProble
       text: 'Those were many connections in a short time. Wait a minute, then try again.',
     }
   }
-  if (says(/failed to fetch|load failed|networkerror|HTTP 5/i)) {
+  if (says(/failed to fetch|load failed|networkerror|HTTP \d/i)) {
     return {
       about: null,
       text: 'TapSSH could not be reached. Check your network, then try again.',
