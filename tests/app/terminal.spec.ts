@@ -198,6 +198,7 @@ test.describe('the key bar', () => {
   test('sends a key once per tap, and keeps the keyboard open', async ({ app, server }) => {
     await app.login(server)
     await app.type(' ')
+    await expect.poll(() => app.typed()).toMatch(/ $/)
     for (const [label, code] of [
       ['Esc', '\x1b'],
       ['Tab', '\t'],
@@ -311,7 +312,7 @@ test.describe('Ctrl and Alt of the key bar', () => {
     await expect(app.key('Paste'), 'the usual row is back').toBeVisible()
     await app.key('Ctrl').tap()
     await app.key('Left').tap()
-    expect(app.typed(before)).toBe('\f\x1b[1;5D')
+    await expect.poll(() => app.typed(before)).toBe('\f\x1b[1;5D')
   })
 
   test('stay when they are pressed twice', async ({ app }) => {
@@ -375,6 +376,7 @@ test('an arrow that is held down repeats', async ({ app, server }) => {
   await app.page.mouse.down()
   await app.page.waitForTimeout(900)
   await app.page.mouse.up()
+  await app.page.waitForTimeout(100) // The last one may still be on its way.
   const presses = () => app.typed(before).split('\x1b[D').length - 1
   const pressed = presses()
   expect(pressed).toBeGreaterThan(3)
