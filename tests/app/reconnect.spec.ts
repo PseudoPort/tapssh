@@ -132,7 +132,7 @@ test.describe('after the connection drops', () => {
 
   test('a program that asked the terminal something gets its answer', async ({ app, network }) => {
     await app.type(`clear; sleep 2; ${ASK}\n`)
-    await expect.poll(() => app.promptNumber()).toBeNull()
+    await expect.poll(() => app.lines(), 'it runs').toEqual([])
     network.goAway()
     await app.page.waitForTimeout(3000)
     network.comeBack()
