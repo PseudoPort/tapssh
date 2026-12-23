@@ -30,7 +30,7 @@ test.describe('the Paste button', () => {
     app,
     folder,
   }) => {
-    await app.type('clear; cat > file\n')
+    await start(app, 'cat > file', /^$/)
     await expect.poll(() => folder.names()).toEqual(['file'])
     await app.copy('a\nb\nc\n')
     await app.pasteButton.click()
@@ -46,7 +46,7 @@ test.describe('the Paste button', () => {
   })
 
   test('asks nothing for one line', async ({ app, folder }) => {
-    await app.type('clear; cat > file\n')
+    await start(app, 'cat > file', /^$/)
     await expect.poll(() => folder.names()).toEqual(['file'])
     await app.copy('one line')
     await app.pasteButton.click()
@@ -97,7 +97,7 @@ test.describe('the Paste button', () => {
   }) => {
     // Input travels in messages of 4 KB. The emoji sits right on that edge.
     const text = ('x'.repeat(1023) + '\n').repeat(3) + 'x'.repeat(1023) + '😀é'
-    await app.type('clear; cat > file\n')
+    await start(app, 'cat > file', /^$/)
     await expect.poll(() => folder.names()).toEqual(['file'])
     await app.copy(text)
     await app.pasteButton.click()
