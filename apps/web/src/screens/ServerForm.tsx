@@ -29,6 +29,7 @@ export function NewServerPage() {
   const closePage = useUIStore((s) => s.closePage)
   const form = useLoginStore((s) => s.form)
   const setForm = useLoginStore((s) => s.setForm)
+  const setFormSecrets = useLoginStore((s) => s.setFormSecrets)
   const device = useDevice()
   const desktop = useLayout() === 'desktop'
   const id = useId()
@@ -85,7 +86,7 @@ export function NewServerPage() {
             problem={problem}
             onChange={(changes) => {
               setProblem(null)
-              setForm({ secrets: { ...form.secrets, ...changes } })
+              setFormSecrets(changes)
             }}
           />
           <TextField

@@ -106,7 +106,10 @@ function KeyPicker({
     if (!file) return
     setTyping(false)
     if (file.size > MAX_KEY_BYTES) return setRefused('This file is too big for a key.')
-    take(await file.text(), file.name)
+    // Can take a while, for a file from the cloud for example.
+    const text = await file.text().catch(() => null)
+    if (text === null) return setRefused('This file can’t be read.')
+    take(text, file.name)
   }
 
   async function paste() {

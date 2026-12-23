@@ -245,6 +245,7 @@ export class App {
     if (key !== undefined) {
       await this.choose('Private key')
       await this.pickKey(key)
+      await expect(this.dialog.getByText(/ is ready, /)).toBeVisible()
     }
     if (passphrase !== undefined) await this.field(/^Passphrase/).fill(passphrase)
     if (name !== undefined) await this.field(/^Name/).fill(name)

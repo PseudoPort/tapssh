@@ -324,6 +324,39 @@ test.describe('a key with a passphrase', () => {
     await app.prompt()
   })
 
+  test('may get its passphrase before its file is read', async ({ app, server }) => {
+    await app.page.evaluate(() => {
+      const { text } = Blob.prototype
+      Blob.prototype.text = function () {
+        return new Promise((resolve) => {
+          Object.assign(window, { read: () => resolve(text.call(this)) })
+        })
+      }
+    })
+    await app.newServerButton.click()
+    await app.fillForm({ host: HOST, port: server.port, username: USERNAME })
+    await app.choose('Private key')
+    await app.pickKey(server.newKey('ed25519', 'correct horse'))
+    await app.field(/^Passphrase/).fill('correct horse')
+    await app.page.evaluate(() => (window as unknown as { read: () => void }).read())
+    await expect(app.dialog.getByText(/^id_ed25519 is ready, \d+ B$/)).toBeVisible()
+    await app.connectButton.click()
+    await app.trustButton.click()
+    await app.prompt()
+  })
+
+  test('says when its file cannot be read', async ({ app }) => {
+    await app.page.evaluate(() => {
+      Blob.prototype.text = async () => {
+        throw new DOMException('The file could not be read', 'NotReadableError')
+      }
+    })
+    await app.newServerButton.click()
+    await app.choose('Private key')
+    await app.pickKey('')
+    await expect(app.dialog.getByRole('alert')).toHaveText('This file can’t be read.')
+  })
+
   test('can be pasted', async ({ app, server }) => {
     await app.newServerButton.click()
     await app.choose('Private key')

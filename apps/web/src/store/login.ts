@@ -77,6 +77,7 @@ interface LoginState {
   /** Kept until a login succeeds, so that a mistake doesn't mean typing everything again. */
   form: ServerForm
   setForm: (changes: Partial<ServerForm>) => void
+  setFormSecrets: (changes: Partial<Secrets>) => void
 }
 
 const NO_LOGIN = {
@@ -93,6 +94,8 @@ export const useLoginStore = create<LoginState>((set) => ({
   setSecrets: (changes) => set((s) => ({ secrets: { ...s.secrets, ...changes } })),
   form: EMPTY_FORM,
   setForm: (changes) => set((s) => ({ form: { ...s.form, ...changes } })),
+  setFormSecrets: (changes) =>
+    set(({ form }) => ({ form: { ...form, secrets: { ...form.secrets, ...changes } } })),
 }))
 
 const { setState: set, getState: get } = useLoginStore
